@@ -1,0 +1,17 @@
+# Rust / Tauri build artifacts
+/target/
+/gen/
+
+# Large pre-built binaries, DLLs, and ONNX model weights (distributed via GitHub Releases)
+/dist/
+/models/*.onnx
+*.onnx
+*.dll
+*.exe
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

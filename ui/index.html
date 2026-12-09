@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>星布谷地 · 音乐地砖 MIDI 转换器</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-glow glow-1"></div>
+  <div class="ambient-glow glow-2"></div>
+
+  <div class="app-shell">
+    <!-- 1. Sleek Single-Row Header -->
+    <header class="card top-bar">
+      <div class="bar-group left-group">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">星布地砖</span>
+        </div>
+
+        <button id="btnOpen" class="btn btn-primary" title="打开 MIDI 文件 (Ctrl+O)，也支持直接拖拽 .mid 文件">
+          打开 MIDI
+        </button>
+
+        <button id="btnAudioStudio" class="btn btn-violet" title="导入 MP3 / WAV / FLAC，AI 转 MIDI（也支持直接拖入 MP3）">
+          MP3 转 MIDI
+        </button>
+
+        <button id="btnSamples" class="btn" title="加载内置示例曲">示例曲 ▾</button>
+
+        <div id="songInfoPill" class="pill pill-info song-pill" title="">拖入 .mid / .mp3 文件</div>
+
+        <select id="selTrack" class="select track-select" title="选择转换音轨"></select>
+      </div>
+
+      <div class="bar-group right-group">
+        <button id="btnExportMenu" class="btn" title="导出蓝图 PNG、标准 MIDI 或复制文本谱">导出 ▾</button>
+        <button id="btnShortcuts" class="btn" title="快捷键速查表 (F1)">快捷键</button>
+        <button id="btnTheme" class="btn btn-icon" title="切换晴空浅色 / 星夜深色主题">🌙</button>
+      </div>
+    </header>
+
+    <!-- 2. Mini Piano-Roll Clip Trimmer -->
+    <section class="card clip-card">
+      <div class="section-head">
+        <div class="head-left">
+          <span class="sec-title">剪辑</span>
+        </div>
+        <div class="head-controls">
+          <label class="inline-field" title="剪辑起止秒数">
+            <input id="inpStartSec" type="number" step="0.5" min="0" class="num-input sm" />
+            <span class="sep">~</span>
+            <input id="inpEndSec" type="number" step="0.5" min="0" class="num-input sm" />
+            <span class="field-lbl">s</span>
+          </label>
+          <label class="inline-field" title="按小节截取">
+            <span class="field-lbl">小节</span>
+            <input id="inpStartBar" type="number" step="1" min="1" class="num-input xs" />
+            <span class="sep">~</span>
+            <input id="inpEndBar" type="number" step="1" min="1" class="num-input xs" />
+          </label>
+          <label class="chk-pill" title="裁掉片段开头到第一个音符之间的空白">
+            <input id="chkTrimSilence" type="checkbox" checked />
+            <span>去头空</span>
+          </label>
+          <button id="btnResetClip" class="btn btn-sm">全曲</button>
+        </div>
+      </div>
+      <div class="trimmer-wrap">
+        <canvas id="trimmerCanvas"></canvas>
+      </div>
+    </section>
+
+    <!-- 3. Compact Split Control Deck -->
+    <section class="deck-grid">
+      <!-- Left: Walk / Run Speed + Half-Grid Beat Matching -->
+      <div class="card deck-card">
+        <div class="section-head">
+          <span class="sec-title">移速与节拍</span>
+          <span id="tempoBadge" class="pill pill-info">-- BPM</span>
+        </div>
+
+        <div class="seg-group speed-seg">
+          <button id="btnWalk" class="seg-btn active" data-speed="walk" title="实测走路：3.85s / 20格（5.19 格/秒）">
+            走路 5.19/s
+          </button>
+          <button id="btnRun" class="seg-btn" data-speed="run" title="实测跑步：2.70s / 20格（7.41 格/秒）">
+            跑步 7.41/s
+          </button>
+        </div>
+
+        <div class="ctrl-row">
+          <label class="chk-pill" title="允许地砖之间间隔 0.5、1.5 等半格摆放">
+            <input id="chkHalfGrid" type="checkbox" checked />
+            <span>半格 0.5</span>
+          </label>
+          <label class="chk-pill" title="自动选最接近原曲 BPM 的每拍格数">
+            <input id="chkAutoTpb" type="checkbox" checked />
+            <span>自动拍格</span>
+          </label>
+          <select id="selTpb" class="select sm" disabled></select>
+          <span id="rhythmSummary" class="muted-inline push-right"></span>
+        </div>
+      </div>
+
+      <!-- Right: 8-Tile Auto Transpose & Loudness Melody Extraction -->
+      <div class="card deck-card">
+        <div class="section-head">
+          <span class="sec-title">音高与旋律</span>
+          <div class="head-controls">
+            <span id="transposeHint" class="muted-inline"></span>
+            <span id="fitBadge" class="pill pill-success">直击 --%</span>
+          </div>
+        </div>
+
+        <div class="ctrl-row">
+          <label class="chk-pill" title="自动寻找最贴合 Do~Do' 8 音的最佳移调">
+            <input id="chkAutoTranspose" type="checkbox" checked />
+            <span>自动移调</span>
+          </label>
+          <input id="inpTranspose" type="number" min="-36" max="36" step="1" value="0" class="num-input xs" disabled title="手动移调半音数" />
+          <label class="inline-field">
+            <span class="field-lbl">主旋律</span>
+            <select id="selChordPolicy" class="select sm">
+              <option value="loudest" selected>最响音</option>
+              <option value="smart_melody">智能提取</option>
+              <option value="highest">最高音</option>
+              <option value="lowest">最低音</option>
+            </select>
+          </label>
+          <label class="inline-field" title="过滤力度低于该值的音符（0 为不限）">
+            <span class="field-lbl">响度≥</span>
+            <input id="inpMinVel" type="number" min="0" max="125" step="5" value="0" class="num-input xs" />
+          </label>
+          <button id="btnAutoVel" class="btn btn-sm" title="自动测算主旋律与伴奏的力度阈值">自动</button>
+          <label class="chk-pill" title="智能提取模式下过滤长音期间的伴奏填充">
+            <input id="chkFilterAccomp" type="checkbox" checked disabled />
+            <span>滤伴奏</span>
+          </label>
+        </div>
+
+        <div class="ctrl-row">
+          <label class="inline-field">
+            <span class="field-lbl">超八度</span>
+            <select id="selOctave" class="select sm">
+              <option value="fold" selected>折叠</option>
+              <option value="clamp">截断</option>
+              <option value="skip">跳过</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span class="field-lbl">黑键</span>
+            <select id="selAccidental" class="select sm">
+              <option value="snap" selected>吸附</option>
+              <option value="skip">跳过</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span class="field-lbl">碰撞</span>
+            <select id="selCollision" class="select sm">
+              <option value="keep_highest" selected>保节奏</option>
+              <option value="push_right">顺延</option>
+            </select>
+          </label>
+          <span id="velRangeHint" class="muted-inline push-right"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Single / Dual Half-Grid Runway Card -->
+    <section class="card road-card">
+      <div class="section-head">
+        <div class="head-left">
+          <div class="seg-group mode-seg">
+            <button id="btnSingle" class="seg-btn active" data-layout="single">单直线</button>
+            <button id="btnDual" class="seg-btn dual-accent" data-layout="dual">双列双音</button>
+          </div>
+          <div class="edit-actions">
+            <button id="btnUndo" class="btn btn-sm" disabled title="撤销 (Ctrl+Z)">↶</button>
+            <button id="btnRedo" class="btn btn-sm" disabled title="重做 (Ctrl+Y)">↷</button>
+            <button id="btnResetEdits" class="btn btn-sm hidden" title="放弃手动微调并恢复自动转换">重置</button>
+          </div>
+          <span id="editHint" class="muted-inline"></span>
+        </div>
+
+        <div class="head-controls">
+          <select id="selLabelMode" class="select sm" title="地砖显示标注">
+            <option value="solfege" selected>Do ~ Do'</option>
+            <option value="jianpu">1 ~ 1̇</option>
+            <option value="note">C4 ~ C5</option>
+            <option value="cn">哆唻咪</option>
+          </select>
+          <input id="rngZoom" type="range" min="30" max="66" value="46" class="slider sm" title="缩放画布 (Ctrl+滚轮)" />
+        </div>
+      </div>
+
+      <!-- Dual-lane options sub-bar -->
+      <div id="dualBar" class="sub-bar hidden">
+        <label class="chk-pill">
+          <input id="chkDualBlackSim" type="checkbox" checked />
+          <span>黑键双白键模拟 (#F→Fa+Sol)</span>
+        </label>
+        <label class="inline-field">
+          <span class="field-lbl">副排</span>
+          <select id="selDualHarmony" class="select sm">
+            <option value="second_highest" selected>次高音</option>
+            <option value="lowest">最低音</option>
+          </select>
+        </label>
+        <span id="dualTip" class="muted-inline">沿橙色接缝直行 · ↑/↓ 切排</span>
+      </div>
+
+      <!-- Scrollable HiDPI Runway Canvas -->
+      <div id="runwayViewport" class="runway-viewport">
+        <canvas id="runwayCanvas"></canvas>
+      </div>
+
+      <!-- Flicker-Free Runway Progress Minimap -->
+      <div class="progress-row">
+        <span class="field-lbl">进度</span>
+        <div class="minimap-wrap">
+          <canvas id="minimapCanvas"></canvas>
+        </div>
+        <span id="minimapReadout" class="mono-readout fixed-minimap-readout">0 / 0格 · 0.0s</span>
+      </div>
+
+      <!-- Material Counts & 8 Interactive Audition Keys -->
+      <div class="stats-bar">
+        <div class="stats-left">
+          <span id="roadStatsPill" class="pill pill-info">0 格 · 0 砖</span>
+          <span id="collisionPill" class="pill pill-warn hidden"></span>
+        </div>
+        <div id="tilePads" class="tile-pads"></div>
+      </div>
+    </section>
+
+    <!-- 5. Clean Transport Footer -->
+    <footer class="card transport-bar">
+      <div class="bar-group">
+        <button id="btnPlayOrig" class="btn btn-primary btn-tall" title="试听原 MIDI 片段 (Shift+Space)">▶ 原曲</button>
+        <button id="btnPlayTiles" class="btn btn-emerald btn-tall" title="试听踩砖效果 (Space)">▶ 踩砖</button>
+        <button id="btnPause" class="btn btn-tall" disabled title="暂停 / 继续">⏸</button>
+        <button id="btnStop" class="btn btn-tall" disabled title="停止 (Esc)">⏹</button>
+        <span id="playStatus" class="play-status">就绪</span>
+      </div>
+
+      <div class="transport-scrub">
+        <input id="rngProgress" type="range" min="0" max="1000" value="0" class="slider full" />
+        <span id="timeReadout" class="mono-readout fixed-time-readout">00:00.0 / 00:00.0</span>
+      </div>
+
+      <div class="bar-group">
+        <label class="chk-pill" title="原曲按走路/跑步匹配曲速播放，与踩砖 1:1 对照">
+          <input id="chkSyncOrigSpeed" type="checkbox" checked />
+          <span>同步变速</span>
+        </label>
+        <label class="chk-pill" title="踩砖时附带每格脚步节拍声">
+          <input id="chkFootsteps" type="checkbox" />
+          <span>脚步</span>
+        </label>
+        <label class="inline-field" title="试听音量">
+          <span class="field-lbl">🔊</span>
+          <input id="rngVolume" type="range" min="0" max="100" value="60" class="slider xs" />
+        </label>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Top-Level Fixed Dropdown Menus (Never clipped by card backdrop-filter!) -->
+  <div id="sampleMenu" class="floating-menu hidden">
+    <button data-sample="ode">欢乐颂（F大调 · 双轨自动移调）</button>
+    <button data-sample="canon">卡农旋律（D大调 · 剪辑与半格节奏）</button>
+    <button data-sample="twinkle">小星星（C大调 · 8音精准对照）</button>
+  </div>
+
+  <div id="exportMenu" class="floating-menu hidden">
+    <button id="btnExportPng">🖼 导出铺设蓝图 PNG（Ctrl+S）</button>
+    <button id="btnExportMidi">🎼 导出标准 MIDI（.mid）</button>
+    <button id="btnCopyText">📋 复制文本铺设表（Ctrl+C）</button>
+  </div>
+
+  <!-- Floating Tooltip -->
+  <div id="canvasTooltip" class="tooltip hidden"></div>
+
+  <!-- Custom Glass Right-Click Context Menu -->
+  <div id="contextMenu" class="context-menu hidden"></div>
+
+  <!-- Shortcuts Modal -->
+  <div id="shortcutsModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>快捷键指南</h3>
+        <button id="btnCloseModal" class="btn btn-sm">关闭 (Esc)</button>
+      </div>
+      <div class="shortcut-grid">
+        <div class="sc-col">
+          <h4>试听播放</h4>
+          <div class="sc-row"><kbd>Space</kbd><span>播放 / 暂停 踩砖</span></div>
+          <div class="sc-row"><kbd>Shift + Space</kbd><span>播放 / 暂停 原曲</span></div>
+          <div class="sc-row"><kbd>Enter</kbd><span>从选中位置试听</span></div>
+          <div class="sc-row"><kbd>Esc</kbd><span>停止 / 取消选中</span></div>
+          <h4 style="margin-top:14px">文件与视图</h4>
+          <div class="sc-row"><kbd>Ctrl + O</kbd><span>打开 MIDI</span></div>
+          <div class="sc-row"><kbd>Ctrl + S</kbd><span>导出 PNG</span></div>
+          <div class="sc-row"><kbd>Ctrl + C</kbd><span>复制文本谱</span></div>
+          <div class="sc-row"><kbd>滚轮 / Ctrl+滚轮</kbd><span>平移 / 缩放</span></div>
+        </div>
+        <div class="sc-col">
+          <h4>画布微调</h4>
+          <div class="sc-row"><kbd>1 ~ 8</kbd><span>放置或改为 Do ~ Do'</span></div>
+          <div class="sc-row"><kbd>Del / Backspace</kbd><span>删除选中地砖</span></div>
+          <div class="sc-row"><kbd>← / →</kbd><span>移动选中格位</span></div>
+          <div class="sc-row"><kbd>Shift + ← / →</kbd><span>跳至相邻地砖</span></div>
+          <div class="sc-row"><kbd>Alt + ← / →</kbd><span>微移地砖半格</span></div>
+          <div class="sc-row"><kbd>↑ / ↓</kbd><span>单直线调音 / 双列切排</span></div>
+          <div class="sc-row"><kbd>Alt + ↑ / ↓</kbd><span>双列模式调音</span></div>
+          <div class="sc-row"><kbd>+ / -</kbd><span>插入 / 删除空步</span></div>
+          <div class="sc-row"><kbd>Ctrl + Z / Y</kbd><span>撤销 / 重做</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI Audio-to-MIDI Studio Modal -->
+  <div id="audioModal" class="modal-backdrop hidden">
+    <div class="modal-card audio-modal">
+      <div class="modal-head">
+        <div class="head-left">
+          <h3>AI 音频转 MIDI</h3>
+          <span id="audioModelBadge" class="pill pill-ok-sm">检查模型...</span>
+        </div>
+        <button id="btnCloseAudioModal" class="btn btn-sm">关闭</button>
+      </div>
+
+      <div class="audio-top-row">
+        <button id="btnPickAudio" class="btn btn-violet">选择音频</button>
+        <span id="audioFilePill" class="pill pill-info audio-file-pill">支持 MP3 / WAV / FLAC / M4A</span>
+        <div class="audio-preview-btns">
+          <button id="btnPlayAudioClip" class="btn btn-sm" disabled>▶ 原片段</button>
+          <button id="btnPlayVocalClip" class="btn btn-sm" disabled title="运行人声模式转写后可试听分离人声">▶ 分离人声</button>
+          <button id="btnStopAudioPreview" class="btn btn-sm" disabled>⏹</button>
+        </div>
+      </div>
+
+      <div class="wave-section">
+        <div class="section-head">
+          <span class="sec-sub">拖动紫柄截取副歌（建议 15~45s）</span>
+          <div class="head-controls">
+            <label class="inline-field">
+              <input id="inpAudioStart" type="number" step="0.5" min="0" value="0" class="num-input sm" />
+              <span class="sep">~</span>
+              <input id="inpAudioEnd" type="number" step="0.5" min="0" value="30" class="num-input sm" />
+              <span class="field-lbl">s</span>
+            </label>
+            <span id="audioClipDur" class="mono-readout">0.0s</span>
+          </div>
+        </div>
+        <div class="wave-wrap">
+          <canvas id="waveCanvas"></canvas>
+        </div>
+      </div>
+
+      <div class="mode-cards">
+        <button id="cardModePiano" class="mode-card active" data-aimode="piano">
+          <div class="mc-title">🎹 纯钢琴 / 器乐</div>
+          <div class="mc-desc">Basic Pitch 直接转写多音与和弦（极速）</div>
+        </button>
+        <button id="cardModeVocal" class="mode-card" data-aimode="vocal_melody">
+          <div class="mc-title">🎤 普通歌曲（人声分离）</div>
+          <div class="mc-desc">UVR 剥离鼓点伴奏，再平滑抽出人声主旋律</div>
+        </button>
+      </div>
+
+      <div class="audio-params-row">
+        <label class="inline-field" title="调低识别更多轻音，调高减少杂音">
+          <span class="field-lbl">起音阈值</span>
+          <input id="inpOnsetThresh" type="number" step="0.02" min="0.15" max="0.85" value="0.48" class="num-input sm" />
+        </label>
+        <label class="inline-field">
+          <span class="field-lbl">帧阈值</span>
+          <input id="inpFrameThresh" type="number" step="0.02" min="0.12" max="0.80" value="0.30" class="num-input sm" />
+        </label>
+        <label class="inline-field">
+          <span class="field-lbl">最短(ms)</span>
+          <input id="inpMinNoteMs" type="number" step="10" min="30" max="300" value="65" class="num-input sm" />
+        </label>
+        <label class="inline-field" title="留空自动测速">
+          <span class="field-lbl">BPM</span>
+          <input id="inpOverrideBpm" type="number" step="1" min="40" max="220" placeholder="自动" class="num-input sm" />
+        </label>
+      </div>
+
+      <div id="transcribeProgWrap" class="ai-prog-wrap hidden">
+        <div class="ai-prog-head">
+          <span id="aiProgText">准备中...</span>
+          <span id="aiProgPct" class="mono-readout">0%</span>
+        </div>
+        <div class="ai-prog-track">
+          <div id="aiProgFill" class="ai-prog-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div class="audio-footer">
+        <span class="sec-sub">完成后自动生成 8 音地砖，可在顶栏「导出」保存 .mid</span>
+        <button id="btnRunTranscribe" class="btn btn-violet btn-tall" disabled>✨ 开始转写</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

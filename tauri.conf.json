@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "星布谷地音乐地砖转换器",
+  "version": "2.0.0",
+  "identifier": "com.xingbu.midi.tiles",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "星布谷地 · 音乐地砖 MIDI 转换器",
+        "width": 1360,
+        "height": 900,
+        "minWidth": 1100,
+        "minHeight": 740,
+        "resizable": true,
+        "center": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}
