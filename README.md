@@ -30,9 +30,9 @@
 
 ## 快速使用（免安装）
 
-1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载 `xingbu-midi-tiles-v1.0.0-win64.zip`。
-2. 解压到任意文件夹（保持 `xingbu-midi-tiles.exe`、`WebView2Loader.dll`、`onnxruntime.dll` 与 `models/` 在同一目录）。
-3. 双击运行 **`xingbu-midi-tiles.exe`** 即可使用（Windows 10 / 11 自带 WebView2，无需安装 Python 或其他运行环境）。
+1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载 `PetitPlanet-Midi-v1.0.0-win64.zip`。
+2. 解压到任意文件夹（保持 `PetitPlanet-Midi.exe`、`WebView2Loader.dll`、`onnxruntime.dll` 与 `models/` 在同一目录）。
+3. 双击运行 **`PetitPlanet-Midi.exe`** 即可使用（Windows 10 / 11 自带 WebView2，无需安装 Python 或其他运行环境）。
 
 ---
 
