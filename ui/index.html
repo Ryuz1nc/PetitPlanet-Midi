@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>星布谷地 · 音乐地砖 MIDI 转换器</title>
+  <title>PetitPlanet-Midi · 星布谷地音乐地砖转换器</title>
+  <link rel="icon" type="image/png" href="icon.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -15,7 +16,7 @@
     <header class="card top-bar">
       <div class="bar-group left-group">
         <div class="brand">
-          <span class="brand-dot"></span>
+          <img src="icon.png" class="brand-icon" alt="PetitPlanet-Midi" />
           <span class="brand-name">星布地砖</span>
         </div>
 
@@ -37,37 +38,47 @@
       <div class="bar-group right-group">
         <button id="btnExportMenu" class="btn" title="导出蓝图 PNG、标准 MIDI 或复制文本谱">导出 ▾</button>
         <button id="btnShortcuts" class="btn" title="快捷键速查表 (F1)">快捷键</button>
+        <button id="btnSettings" class="btn" title="设置、检查更新与项目主页">⚙ 设置</button>
         <button id="btnTheme" class="btn btn-icon" title="切换晴空浅色 / 星夜深色主题">🌙</button>
       </div>
     </header>
 
-    <!-- 2. Mini Piano-Roll Clip Trimmer -->
+    <!-- 2. 2D Piano-Roll Time & Pitch-Band Trimmer -->
     <section class="card clip-card">
       <div class="section-head">
         <div class="head-left">
-          <span class="sec-title">剪辑</span>
+          <span class="sec-title">剪辑与音域</span>
+          <span id="pitchBandPill" class="pill pill-info" title="在下方钢琴卷帘拖动上下边线可框选 1 八度内主旋律，直接切掉高低音伴奏">全音域</span>
+          <div id="pitchNudgeGroup" class="nudge-group hidden">
+            <button id="btnPitchUp" class="btn btn-sm btn-nudge" title="音域框整体上移 1 半音（Shift+点击上移 3 半音）">▲</button>
+            <button id="btnPitchDown" class="btn btn-sm btn-nudge" title="音域框整体下移 1 半音（Shift+点击下移 3 半音）">▼</button>
+          </div>
+          <button id="btnAutoOctaveBand" class="btn btn-sm btn-octave" title="自动寻找当前片段内最佳 1 八度（12半音）主旋律框，支持上下拖动微调">🎯 1八度框</button>
+          <button id="btnResetPitchBand" class="btn btn-sm hidden" title="清除音域上下限，恢复全部音高">全音域</button>
+          <button id="btnTrimZoom" class="btn btn-sm" title="将时间轴放大聚焦到当前剪辑片段，看清每个音符细节">🔍 聚焦片段</button>
+          <button id="btnTrimExpand" class="btn btn-sm btn-toggle-active" title="展开/收起钢琴卷帘高度，方便精细框选音域">⤡ 收起</button>
         </div>
         <div class="head-controls">
           <label class="inline-field" title="剪辑起止秒数">
-            <input id="inpStartSec" type="number" step="0.5" min="0" class="num-input sm" />
+            <input id="inpStartSec" type="number" step="0.5" min="0" class="num-input md" />
             <span class="sep">~</span>
-            <input id="inpEndSec" type="number" step="0.5" min="0" class="num-input sm" />
+            <input id="inpEndSec" type="number" step="0.5" min="0" class="num-input md" />
             <span class="field-lbl">s</span>
           </label>
           <label class="inline-field" title="按小节截取">
             <span class="field-lbl">小节</span>
-            <input id="inpStartBar" type="number" step="1" min="1" class="num-input xs" />
+            <input id="inpStartBar" type="number" step="1" min="1" class="num-input sm" />
             <span class="sep">~</span>
-            <input id="inpEndBar" type="number" step="1" min="1" class="num-input xs" />
+            <input id="inpEndBar" type="number" step="1" min="1" class="num-input sm" />
           </label>
           <label class="chk-pill" title="裁掉片段开头到第一个音符之间的空白">
             <input id="chkTrimSilence" type="checkbox" checked />
             <span>去头空</span>
           </label>
-          <button id="btnResetClip" class="btn btn-sm">全曲</button>
+          <button id="btnResetClip" class="btn btn-sm" title="恢复全曲时间与全音域">全曲</button>
         </div>
       </div>
-      <div class="trimmer-wrap">
+      <div id="trimmerWrap" class="trimmer-wrap expanded">
         <canvas id="trimmerCanvas"></canvas>
       </div>
     </section>
@@ -123,8 +134,8 @@
           <label class="inline-field">
             <span class="field-lbl">主旋律</span>
             <select id="selChordPolicy" class="select sm">
-              <option value="loudest" selected>最响音</option>
-              <option value="smart_melody">智能提取</option>
+              <option value="smart_melody" selected>智能提取</option>
+              <option value="loudest">最响音</option>
               <option value="highest">最高音</option>
               <option value="lowest">最低音</option>
             </select>
@@ -135,8 +146,12 @@
           </label>
           <button id="btnAutoVel" class="btn btn-sm" title="自动测算主旋律与伴奏的力度阈值">自动</button>
           <label class="chk-pill" title="智能提取模式下过滤长音期间的伴奏填充">
-            <input id="chkFilterAccomp" type="checkbox" checked disabled />
+            <input id="chkFilterAccomp" type="checkbox" checked />
             <span>滤伴奏</span>
+          </label>
+          <label class="chk-pill" title="自动过滤错拍穿插的跨八度左手伴奏音（适合单轨钢琴改编谱）">
+            <input id="chkFilterLeap" type="checkbox" />
+            <span>滤大跳</span>
           </label>
         </div>
 
@@ -240,6 +255,7 @@
       <div class="bar-group">
         <button id="btnPlayOrig" class="btn btn-primary btn-tall" title="试听原 MIDI 片段 (Shift+Space)">▶ 原曲</button>
         <button id="btnPlayTiles" class="btn btn-emerald btn-tall" title="试听踩砖效果 (Space)">▶ 踩砖</button>
+        <button id="btnPlayVocals" class="btn btn-violet btn-tall hidden" title="试听 AI 分离后的纯人声音轨">▶ 人声</button>
         <button id="btnPause" class="btn btn-tall" disabled title="暂停 / 继续">⏸</button>
         <button id="btnStop" class="btn btn-tall" disabled title="停止 (Esc)">⏹</button>
         <span id="playStatus" class="play-status">就绪</span>
@@ -337,20 +353,28 @@
         <button id="btnPickAudio" class="btn btn-violet">选择音频</button>
         <span id="audioFilePill" class="pill pill-info audio-file-pill">支持 MP3 / WAV / FLAC / M4A</span>
         <div class="audio-preview-btns">
-          <button id="btnPlayAudioClip" class="btn btn-sm" disabled>▶ 原片段</button>
-          <button id="btnPlayVocalClip" class="btn btn-sm" disabled title="运行人声模式转写后可试听分离人声">▶ 分离人声</button>
-          <button id="btnStopAudioPreview" class="btn btn-sm" disabled>⏹</button>
+          <button id="btnPlayAudioClip" class="btn btn-sm" disabled title="试听所选区间的原音频（播放中点「分离人声」可无缝 A/B 对比）">▶ 原片段</button>
+          <button id="btnPlayVocalClip" class="btn btn-sm btn-vocal-preview" disabled title="试听 UVR 分离出的纯人声（支持与原片段无缝 A/B 切换）">▶ 分离人声</button>
+          <button id="btnStopAudioPreview" class="btn btn-sm" disabled title="停止预览">⏹</button>
+          <button id="btnExportVocalsWav" class="btn btn-sm hidden" title="将已分离的人声音轨导出为立体声 WAV">导出 WAV</button>
         </div>
       </div>
 
       <div class="wave-section">
         <div class="section-head">
-          <span class="sec-sub">拖动紫柄截取副歌（建议 15~45s）</span>
+          <div class="head-left">
+            <span class="sec-sub">拖动紫柄截取副歌（建议 15~45s）</span>
+            <div id="waveViewSwitch" class="seg-group wave-seg hidden" title="切换波形显示模式">
+              <button class="seg-btn sm" data-waveview="original">原曲</button>
+              <button class="seg-btn sm active" data-waveview="overlay">叠加</button>
+              <button class="seg-btn sm" data-waveview="vocals">纯人声</button>
+            </div>
+          </div>
           <div class="head-controls">
             <label class="inline-field">
-              <input id="inpAudioStart" type="number" step="0.5" min="0" value="0" class="num-input sm" />
+              <input id="inpAudioStart" type="number" step="0.5" min="0" value="0" class="num-input md" />
               <span class="sep">~</span>
-              <input id="inpAudioEnd" type="number" step="0.5" min="0" value="30" class="num-input sm" />
+              <input id="inpAudioEnd" type="number" step="0.5" min="0" value="30" class="num-input md" />
               <span class="field-lbl">s</span>
             </label>
             <span id="audioClipDur" class="mono-readout">0.0s</span>
@@ -358,6 +382,11 @@
         </div>
         <div class="wave-wrap">
           <canvas id="waveCanvas"></canvas>
+        </div>
+        <div class="audio-preview-bar">
+          <span id="audioPreviewStatus" class="preview-status-tag">选择音频后可试听原片段或先分离人声</span>
+          <input id="rngAudioPreview" type="range" min="0" max="1000" value="0" class="slider full" disabled />
+          <span id="audioPreviewTime" class="mono-readout fixed-preview-time">00:00.0 / 00:00.0</span>
         </div>
       </div>
 
@@ -402,8 +431,96 @@
       </div>
 
       <div class="audio-footer">
-        <span class="sec-sub">完成后自动生成 8 音地砖，可在顶栏「导出」保存 .mid</span>
-        <button id="btnRunTranscribe" class="btn btn-violet btn-tall" disabled>✨ 开始转写</button>
+        <span id="audioFooterHint" class="sec-sub">完成后自动生成 8 音地砖，可在顶栏「导出」保存 .mid</span>
+        <div class="audio-footer-btns">
+          <button id="btnSeparateVocals" class="btn btn-emerald btn-tall hidden" disabled title="仅运行 UVR 人声分离，分离后可试听与对比，后续转写自动复用缓存">🎤 先分离人声</button>
+          <button id="btnRunTranscribe" class="btn btn-violet btn-tall" disabled>✨ 开始转写</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & About Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card settings-modal">
+      <div class="modal-head">
+        <div class="head-left">
+          <h3>⚙ 设置与关于</h3>
+          <span id="settingsVerPill" class="pill pill-info">v1.1.0</span>
+        </div>
+        <button id="btnCloseSettingsModal" class="btn btn-sm">关闭 (Esc)</button>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-sec-title">外观与偏好</div>
+        <div class="settings-row">
+          <span class="settings-lbl">界面主题</span>
+          <div class="seg-group">
+            <button id="btnSetThemeLight" class="seg-btn sm active">☀ 晴空浅色</button>
+            <button id="btnSetThemeDark" class="seg-btn sm">🌙 星夜深色</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <span class="settings-lbl">地砖标注显示</span>
+          <select id="selSettingsLabelMode" class="select sm">
+            <option value="solfege" selected>Do ~ Do'</option>
+            <option value="jianpu">1 ~ 1̇</option>
+            <option value="note">C4 ~ C5</option>
+            <option value="cn">哆唻咪</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <span class="settings-lbl">剪辑与音域卷帘</span>
+          <label class="chk-pill">
+            <input id="chkSettingsExpandTrim" type="checkbox" checked />
+            <span>展开大图模式（方便框选 1 八度）</span>
+          </label>
+        </div>
+        <div class="settings-row">
+          <span class="settings-lbl">本地离线 AI 模型</span>
+          <div class="head-controls">
+            <span id="settingsModelStatus" class="muted-inline">检查中...</span>
+            <button id="btnOpenModelsDir" class="btn btn-sm">📂 模型目录</button>
+            <button id="btnOpenAppDir" class="btn btn-sm">📂 程序目录</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-sec-head">
+          <span class="settings-sec-title">检查更新</span>
+          <button id="btnCheckUpdate" class="btn btn-primary btn-sm">🔄 检查更新</button>
+        </div>
+        <div id="updateStatusBox" class="update-box">
+          <span id="updateStatusText" class="muted-inline">点击「检查更新」联网比对 GitHub 最新 Release 版本</span>
+          <button id="btnOpenReleasePage" class="btn btn-emerald btn-sm hidden">⬇ 前往下载新版</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-sec-title">项目页面与支持</div>
+        <div class="settings-links-grid">
+          <button id="btnOpenRepo" class="btn settings-link-btn">
+            <span class="link-title">🌐 GitHub 项目主页</span>
+            <span class="link-sub">Ryuz1nc/PetitPlanet-Midi</span>
+          </button>
+          <button id="btnOpenReleases" class="btn settings-link-btn">
+            <span class="link-title">📦 Releases 版本下载</span>
+            <span class="link-sub">查看历史更新与安装包</span>
+          </button>
+          <button id="btnOpenIssues" class="btn settings-link-btn">
+            <span class="link-title">🐛 问题反馈 / 建议</span>
+            <span class="link-sub">提交 Bug 或新功能想法</span>
+          </button>
+          <button id="btnSettingsShortcuts" class="btn settings-link-btn">
+            <span class="link-title">⌨ 快捷键速查表</span>
+            <span class="link-sub">查看画布微调与试听快捷键</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="settings-footer">
+        <span id="settingsAboutFoot" class="sec-sub">PetitPlanet-Midi · 星布谷地音乐地砖转换器 · MIT License</span>
       </div>
     </div>
   </div>

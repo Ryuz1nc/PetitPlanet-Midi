@@ -7,7 +7,17 @@ mod midi_engine;
 mod tile_converter;
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+const REPO_URL: &str = "https://github.com/Ryuz1nc/PetitPlanet-Midi";
+const REPO_RELEASES_API: &str =
+    "https://api.github.com/repos/Ryuz1nc/PetitPlanet-Midi/releases/latest";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -15,19 +25,33 @@ use serde::Serialize;
 use tauri::{Emitter, State, WindowEvent};
 
 use ai_transcribe::{
-    check_model_status, export_song_to_midi_bytes, transcribe_audio_clip, ModelStatus,
-    TranscribeOptions,
+    check_model_status, export_song_to_midi_bytes, separate_audio_clip_vocals,
+    transcribe_audio_clip_with_cache, ModelStatus, TranscribeOptions,
 };
-use audio_decode::{decode_audio_file, encode_mono_wav_44100, DecodedAudio};
+use audio_decode::{
+    compute_waveform_peaks, decode_audio_file, encode_mono_wav_44100, encode_stereo_wav_44100,
+    DecodedAudio, WORK_SAMPLE_RATE,
+};
 use audio_synth::{render_original_clip_wav, render_tile_dyad_wav, render_tile_simulation_wav};
 use midi_engine::{build_sample_song, load_midi_file, MidiSong, TrackInfo};
 use tile_converter::{
     convert_midi_to_tiles, edit_delete_space, edit_delete_tile, edit_insert_space,
     edit_nudge_tile, edit_set_tile, edit_transpose_tile, format_text_blueprint,
-    suggest_velocity_threshold, ConversionConfig, ConversionResult, TileSpec, TILE_SPECS,
+    suggest_one_octave_band, suggest_velocity_threshold, ConversionConfig, ConversionResult,
+    TileSpec, TILE_SPECS,
 };
 
 const MAX_UNDO_STEPS: usize = 60;
+
+struct IsolatedVocalsCache {
+    audio_path: String,
+    audio_name: String,
+    start_sec: f64,
+    end_sec: f64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    peaks: Vec<f32>,
+}
 
 struct AppState {
     song: Option<MidiSong>,
@@ -37,7 +61,8 @@ struct AppState {
     redo_stack: Vec<ConversionResult>,
     manual_edit_count: usize,
     loaded_audio: Option<Arc<DecodedAudio>>,
-    isolated_vocals: Option<(Vec<f32>, Vec<f32>)>,
+    isolated_vocals: Option<IsolatedVocalsCache>,
+    song_vocals_attached: bool,
 }
 
 impl Default for AppState {
@@ -51,6 +76,7 @@ impl Default for AppState {
             manual_edit_count: 0,
             loaded_audio: None,
             isolated_vocals: None,
+            song_vocals_attached: false,
         }
     }
 }
@@ -105,6 +131,14 @@ struct AudioLoadedView {
     peaks: Vec<f32>,
     model_status: ModelStatus,
     has_isolated_vocals: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VocalSeparationView {
+    start_sec: f64,
+    end_sec: f64,
+    duration_sec: f64,
+    peaks: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,11 +197,12 @@ fn snapshot_state(st: &AppState) -> StateResponse {
         can_redo: !st.redo_stack.is_empty(),
         manual_edit_count: st.manual_edit_count,
         tile_specs: TILE_SPECS.to_vec(),
-        has_isolated_vocals: st.isolated_vocals.is_some(),
+        has_isolated_vocals: st.song_vocals_attached && st.isolated_vocals.is_some(),
     }
 }
 
 fn apply_new_song(st: &mut AppState, song: MidiSong) {
+    st.song_vocals_attached = false;
     let melodic: Vec<&TrackInfo> = song.tracks.iter().filter(|t| !t.is_percussion).collect();
     if st.config.layout_mode == "dual" {
         st.config.track_index = None;
@@ -179,6 +214,8 @@ fn apply_new_song(st: &mut AppState, song: MidiSong) {
 
     st.config.clip_start_sec = 0.0;
     st.config.clip_end_sec = Some(song.duration_sec);
+    st.config.pitch_min = None;
+    st.config.pitch_max = None;
     st.config.min_melody_velocity = 0;
 
     let res = convert_midi_to_tiles(&song, &st.config);
@@ -204,6 +241,170 @@ fn push_undo(st: &mut AppState) {
         }
         st.redo_stack.clear();
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppAboutInfo {
+    name: String,
+    version: String,
+    repo_url: String,
+    releases_url: String,
+    issues_url: String,
+    models_dir: String,
+    model_status: ModelStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateCheckResult {
+    current_version: String,
+    latest_version: String,
+    has_update: bool,
+    release_name: String,
+    release_notes: String,
+    release_url: String,
+    published_at: String,
+}
+
+fn parse_semver_tuple(v: &str) -> (u32, u32, u32) {
+    let trimmed = v.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+#[tauri::command]
+fn get_app_info() -> AppAboutInfo {
+    let st = check_model_status();
+    AppAboutInfo {
+        name: "PetitPlanet-Midi".into(),
+        version: APP_VERSION.into(),
+        repo_url: REPO_URL.into(),
+        releases_url: format!("{REPO_URL}/releases"),
+        issues_url: format!("{REPO_URL}/issues"),
+        models_dir: st.models_dir.clone(),
+        model_status: st,
+    }
+}
+
+#[tauri::command]
+async fn check_github_update() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("curl.exe");
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: PetitPlanet-Midi-Updater",
+            REPO_RELEASES_API,
+        ]);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("无法启动网络请求工具 (curl.exe): {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("检查更新失败，请检查网络连接或稍后重试 ({})", err.trim()));
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("解析 GitHub Release 响应失败: {e}"))?;
+        let tag = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if tag.is_empty() {
+            return Err("未在 GitHub 仓库中找到已发布的 Release 版本".into());
+        }
+        let release_name = json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&tag)
+            .to_string();
+        let release_notes = json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(500)
+            .collect();
+        let release_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&format!("{REPO_URL}/releases"))
+            .to_string();
+        let published_at = json
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let cur_v = parse_semver_tuple(APP_VERSION);
+        let lat_v = parse_semver_tuple(&tag);
+        let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+
+        Ok(UpdateCheckResult {
+            current_version: APP_VERSION.into(),
+            latest_version: latest_clean,
+            has_update: lat_v > cur_v,
+            release_name,
+            release_notes,
+            release_url,
+            published_at,
+        })
+    })
+    .await
+    .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with(REPO_URL) {
+        return Err("仅允许打开本项目 GitHub 官方页面".into());
+    }
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg(&url);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_app_folder(target: String) -> Result<(), String> {
+    let dir = if target == "models" {
+        let st = check_model_status();
+        let p = PathBuf::from(&st.models_dir);
+        if p.is_dir() {
+            p
+        } else {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg(dir);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map_err(|e| format!("打开文件夹失败: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -310,12 +511,12 @@ fn render_audio_source_preview(
 ) -> Result<AudioResponse, String> {
     let st = state.lock().map_err(|e| e.to_string())?;
     if use_vocals {
-        let (vl, vr) = st
+        let cache = st
             .isolated_vocals
             .as_ref()
-            .ok_or_else(|| "尚未生成分离人声，请先以「普通歌曲(人声分离)」模式运行一次 AI 转写".to_string())?;
-        let wav = encode_mono_wav_44100(vl, vr);
-        let dur = vl.len() as f64 / 44100.0;
+            .ok_or_else(|| "尚未生成分离人声，请先点击「先分离人声」或运行人声模式转写".to_string())?;
+        let wav = encode_mono_wav_44100(&cache.left, &cache.right);
+        let dur = cache.left.len() as f64 / WORK_SAMPLE_RATE as f64;
         return Ok(AudioResponse {
             wav_base64: B64.encode(&wav),
             duration_sec: dur,
@@ -335,11 +536,12 @@ fn render_audio_source_preview(
 }
 
 #[tauri::command]
-async fn transcribe_loaded_audio(
-    options: TranscribeOptions,
+async fn separate_loaded_audio_vocals(
+    start_sec: f64,
+    end_sec: f64,
     window: tauri::Window,
     state: State<'_, Mutex<AppState>>,
-) -> Result<StateResponse, String> {
+) -> Result<VocalSeparationView, String> {
     let audio_arc = {
         let st = state.lock().map_err(|e| e.to_string())?;
         st.loaded_audio
@@ -348,8 +550,9 @@ async fn transcribe_loaded_audio(
     };
 
     let win_clone = window.clone();
-    let (song, vocals) = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_audio_clip(&audio_arc, &options, |progress, message| {
+    let audio_for_job = audio_arc.clone();
+    let (vl, vr, s, e) = tauri::async_runtime::spawn_blocking(move || {
+        separate_audio_clip_vocals(&audio_for_job, start_sec, end_sec, |progress, message| {
             let _ = win_clone.emit(
                 "transcribe-progress",
                 TranscribeProgressEvent {
@@ -360,11 +563,172 @@ async fn transcribe_loaded_audio(
         })
     })
     .await
+    .map_err(|err| format!("后台人声分离线程异常: {err}"))??;
+
+    let peaks = compute_waveform_peaks(&vl, &vr, 240);
+    let duration_sec = vl.len() as f64 / WORK_SAMPLE_RATE as f64;
+    let view = VocalSeparationView {
+        start_sec: s,
+        end_sec: e,
+        duration_sec,
+        peaks: peaks.clone(),
+    };
+
+    let mut st = state.lock().map_err(|err| err.to_string())?;
+    st.isolated_vocals = Some(IsolatedVocalsCache {
+        audio_path: audio_arc.path.clone(),
+        audio_name: audio_arc.name.clone(),
+        start_sec: s,
+        end_sec: e,
+        left: vl,
+        right: vr,
+        peaks,
+    });
+    Ok(view)
+}
+
+#[tauri::command]
+fn get_vocal_separation_view(
+    state: State<Mutex<AppState>>,
+) -> Result<Option<VocalSeparationView>, String> {
+    let st = state.lock().map_err(|e| e.to_string())?;
+    Ok(st.isolated_vocals.as_ref().map(|c| VocalSeparationView {
+        start_sec: c.start_sec,
+        end_sec: c.end_sec,
+        duration_sec: c.left.len() as f64 / WORK_SAMPLE_RATE as f64,
+        peaks: c.peaks.clone(),
+    }))
+}
+
+#[tauri::command]
+fn export_vocals_wav_dialog(state: State<Mutex<AppState>>) -> Result<Option<String>, String> {
+    let (default_name, bytes) = {
+        let st = state.lock().map_err(|e| e.to_string())?;
+        let cache = st
+            .isolated_vocals
+            .as_ref()
+            .ok_or_else(|| "当前没有已分离的人声音频".to_string())?;
+        let wav = encode_stereo_wav_44100(&cache.left, &cache.right);
+        (format!("{}_分离人声.wav", cache.audio_name), wav)
+    };
+    let picked = rfd::FileDialog::new()
+        .set_title("导出分离人声音频 (.wav)")
+        .set_file_name(&default_name)
+        .add_filter("WAV 音频", &["wav"])
+        .save_file();
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    std::fs::write(&path, bytes).map_err(|e| format!("写入 WAV 文件失败: {e}"))?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn render_audio_vocals_for_song(state: State<Mutex<AppState>>) -> Result<AudioResponse, String> {
+    let st = state.lock().map_err(|e| e.to_string())?;
+    if !st.song_vocals_attached {
+        return Err("当前曲目没有关联的分离人声".into());
+    }
+    let cache = st
+        .isolated_vocals
+        .as_ref()
+        .ok_or_else(|| "尚未生成分离人声".to_string())?;
+    let res = st.result.as_ref().ok_or("尚未加载曲目")?;
+    let total = cache.left.len().min(cache.right.len());
+    let sr = WORK_SAMPLE_RATE as f64;
+    let s = ((res.clip_origin_sec.max(0.0) * sr).round() as usize).min(total);
+    let end_sec = st
+        .config
+        .clip_end_sec
+        .unwrap_or(total as f64 / sr)
+        .max(res.clip_origin_sec);
+    let e = ((end_sec * sr).round() as usize).clamp(s, total);
+    let (sl, sr_ch) = if e > s {
+        (&cache.left[s..e], &cache.right[s..e])
+    } else {
+        (&cache.left[..total], &cache.right[..total])
+    };
+    let dur = sl.len() as f64 / sr;
+    let wav = encode_mono_wav_44100(sl, sr_ch);
+    Ok(AudioResponse {
+        wav_base64: B64.encode(&wav),
+        duration_sec: dur,
+    })
+}
+
+#[tauri::command]
+async fn transcribe_loaded_audio(
+    options: TranscribeOptions,
+    window: tauri::Window,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<StateResponse, String> {
+    let (audio_arc, cached_vocals) = {
+        let st = state.lock().map_err(|e| e.to_string())?;
+        let audio = st
+            .loaded_audio
+            .clone()
+            .ok_or_else(|| "请先导入一个 MP3 / 音频文件".to_string())?;
+        let clamped_s = options.start_sec.max(0.0).min(audio.duration_sec);
+        let clamped_e = options.end_sec.max(clamped_s + 0.5).min(audio.duration_sec);
+        let cached = if options.mode == "vocal_melody" {
+            st.isolated_vocals.as_ref().and_then(|c| {
+                if c.audio_path == audio.path
+                    && (c.start_sec - clamped_s).abs() < 0.06
+                    && (c.end_sec - clamped_e).abs() < 0.06
+                {
+                    Some((c.left.clone(), c.right.clone()))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        (audio, cached)
+    };
+
+    let start_clamped = options.start_sec.max(0.0).min(audio_arc.duration_sec);
+    let end_clamped = options
+        .end_sec
+        .max(start_clamped + 0.5)
+        .min(audio_arc.duration_sec);
+    let win_clone = window.clone();
+    let audio_for_job = audio_arc.clone();
+    let (song, vocals) = tauri::async_runtime::spawn_blocking(move || {
+        transcribe_audio_clip_with_cache(
+            &audio_for_job,
+            &options,
+            cached_vocals,
+            |progress, message| {
+                let _ = win_clone.emit(
+                    "transcribe-progress",
+                    TranscribeProgressEvent {
+                        progress,
+                        message: message.to_string(),
+                    },
+                );
+            },
+        )
+    })
+    .await
     .map_err(|e| format!("AI 转写任务执行失败: {e}"))??;
 
     let mut st = state.lock().map_err(|e| e.to_string())?;
-    st.isolated_vocals = vocals;
+    let has_voc = vocals.is_some();
+    if let Some((vl, vr)) = vocals {
+        let peaks = compute_waveform_peaks(&vl, &vr, 240);
+        st.isolated_vocals = Some(IsolatedVocalsCache {
+            audio_path: audio_arc.path.clone(),
+            audio_name: audio_arc.name.clone(),
+            start_sec: start_clamped,
+            end_sec: end_clamped,
+            left: vl,
+            right: vr,
+            peaks,
+        });
+    }
     apply_new_song(&mut st, song);
+    st.song_vocals_attached = has_voc;
     Ok(snapshot_state(&st))
 }
 
@@ -404,6 +768,30 @@ fn update_config(config: ConversionConfig, state: State<Mutex<AppState>>) -> Res
         st.undo_stack.clear();
         st.redo_stack.clear();
         st.manual_edit_count = 0;
+    }
+    Ok(snapshot_state(&st))
+}
+
+#[tauri::command]
+fn auto_one_octave_band(state: State<Mutex<AppState>>) -> Result<StateResponse, String> {
+    let mut st = state.lock().map_err(|e| e.to_string())?;
+    let band = st
+        .song
+        .as_ref()
+        .and_then(|s| suggest_one_octave_band(s, &st.config));
+    if let Some((lo, hi)) = band {
+        st.config.pitch_min = Some(lo);
+        st.config.pitch_max = Some(hi);
+        if let Some(ref song) = st.song {
+            let res = convert_midi_to_tiles(song, &st.config);
+            if st.config.auto_transpose {
+                st.config.manual_transpose = res.effective_transpose;
+            }
+            st.result = Some(res);
+            st.undo_stack.clear();
+            st.redo_stack.clear();
+            st.manual_edit_count = 0;
+        }
     }
     Ok(snapshot_state(&st))
 }
@@ -709,6 +1097,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            check_github_update,
+            open_external_url,
+            open_app_folder,
             get_model_status,
             load_sample_song,
             open_midi_dialog,
@@ -716,9 +1108,14 @@ fn main() {
             open_audio_dialog,
             load_audio_path,
             render_audio_source_preview,
+            separate_loaded_audio_vocals,
+            get_vocal_separation_view,
+            export_vocals_wav_dialog,
+            render_audio_vocals_for_song,
             transcribe_loaded_audio,
             export_midi_dialog,
             update_config,
+            auto_one_octave_band,
             auto_detect_velocity,
             edit_set_tile_cmd,
             edit_delete_tile_cmd,

@@ -1,8 +1,12 @@
 [package]
-name = "xingbu-midi-tiles"
-version = "3.0.0"
-description = "星布谷地 · 音乐地砖 MIDI / MP3 AI 转换器 (Rust + Tauri 2 + ONNX)"
+name = "petitplanet-midi"
+version = "1.1.0"
+description = "PetitPlanet-Midi · 星布谷地音乐地砖 MIDI / MP3 AI 转换器 (Rust + Tauri 2 + ONNX)"
 edition = "2021"
+
+[[bin]]
+name = "PetitPlanet-Midi"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

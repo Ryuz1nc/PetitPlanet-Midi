@@ -38,29 +38,33 @@ impl DecodedAudio {
     }
 
     pub fn waveform_peaks(&self, num_bins: usize) -> Vec<f32> {
-        let bins = num_bins.max(32);
-        let n = self.left.len();
-        if n == 0 {
-            return vec![0.0; bins];
-        }
-        let mut peaks = vec![0.0f32; bins];
-        for (i, peak) in peaks.iter_mut().enumerate() {
-            let s = (i * n) / bins;
-            let e = (((i + 1) * n) / bins).max(s + 1).min(n);
-            let mut m = 0.0f32;
-            let step = ((e - s) / 128).max(1);
-            let mut j = s;
-            while j < e {
-                let v = 0.5 * (self.left[j].abs() + self.right[j].abs());
-                if v > m {
-                    m = v;
-                }
-                j += step;
-            }
-            *peak = m.min(1.0);
-        }
-        peaks
+        compute_waveform_peaks(&self.left, &self.right, num_bins)
     }
+}
+
+pub fn compute_waveform_peaks(left: &[f32], right: &[f32], num_bins: usize) -> Vec<f32> {
+    let bins = num_bins.max(32);
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return vec![0.0; bins];
+    }
+    let mut peaks = vec![0.0f32; bins];
+    for (i, peak) in peaks.iter_mut().enumerate() {
+        let s = (i * n) / bins;
+        let e = (((i + 1) * n) / bins).max(s + 1).min(n);
+        let mut m = 0.0f32;
+        let step = ((e - s) / 128).max(1);
+        let mut j = s;
+        while j < e {
+            let v = 0.5 * (left[j].abs() + right[j].abs());
+            if v > m {
+                m = v;
+            }
+            j += step;
+        }
+        *peak = m.min(1.0);
+    }
+    peaks
 }
 
 fn resample_linear(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
@@ -255,6 +259,43 @@ pub fn encode_mono_wav_44100(left: &[f32], right: &[f32]) -> Vec<u8> {
         let s = (0.5 * (left[i] + right[i]) * scale).clamp(-1.0, 1.0);
         let v = (s * 32767.0) as i16;
         wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav
+}
+
+/// Encode stereo 44100 Hz float slices to 16-bit WAV bytes for exporting isolated vocals.
+pub fn encode_stereo_wav_44100(left: &[f32], right: &[f32]) -> Vec<u8> {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let data_bytes = (n * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&WORK_SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(WORK_SAMPLE_RATE * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let mut peak = 0.0f32;
+    for i in 0..n {
+        peak = peak.max(left[i].abs()).max(right[i].abs());
+    }
+    let scale = if peak > 0.96 { 0.96 / peak } else { 1.0 };
+
+    for i in 0..n {
+        let lv = ((left[i] * scale).clamp(-1.0, 1.0) * 32767.0) as i16;
+        let rv = ((right[i] * scale).clamp(-1.0, 1.0) * 32767.0) as i16;
+        wav.extend_from_slice(&lv.to_le_bytes());
+        wav.extend_from_slice(&rv.to_le_bytes());
     }
     wav
 }

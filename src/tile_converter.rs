@@ -35,14 +35,15 @@ pub struct TileSpec {
 }
 
 pub const TILE_SPECS: [TileSpec; 8] = [
-    TileSpec { index: 0, midi_pitch: 60, cn_name: "哆", cn_short: "哆", solfege: "Do", jianpu: "1", note_name: "C4", color_hex: "#F26B6B", border_hex: "#C94848", text_hex: "#FFFFFF" },
-    TileSpec { index: 1, midi_pitch: 62, cn_name: "唻", cn_short: "唻", solfege: "Re", jianpu: "2", note_name: "D4", color_hex: "#F49D52", border_hex: "#CC772D", text_hex: "#FFFFFF" },
-    TileSpec { index: 2, midi_pitch: 64, cn_name: "咪", cn_short: "咪", solfege: "Mi", jianpu: "3", note_name: "E4", color_hex: "#EBC14D", border_hex: "#BF9422", text_hex: "#3A2C06" },
-    TileSpec { index: 3, midi_pitch: 65, cn_name: "发", cn_short: "发", solfege: "Fa", jianpu: "4", note_name: "F4", color_hex: "#55B883", border_hex: "#348F5E", text_hex: "#FFFFFF" },
-    TileSpec { index: 4, midi_pitch: 67, cn_name: "嗦", cn_short: "嗦", solfege: "Sol", jianpu: "5", note_name: "G4", color_hex: "#4CA6E0", border_hex: "#2A7EB5", text_hex: "#FFFFFF" },
-    TileSpec { index: 5, midi_pitch: 69, cn_name: "啦", cn_short: "啦", solfege: "La", jianpu: "6", note_name: "A4", color_hex: "#6E7CE5", border_hex: "#4856BE", text_hex: "#FFFFFF" },
-    TileSpec { index: 6, midi_pitch: 71, cn_name: "西", cn_short: "西", solfege: "Ti", jianpu: "7", note_name: "B4", color_hex: "#A472E6", border_hex: "#7D4BC2", text_hex: "#FFFFFF" },
-    TileSpec { index: 7, midi_pitch: 72, cn_name: "高音哆", cn_short: "哆↑", solfege: "Do'", jianpu: "1̇", note_name: "C5", color_hex: "#EC6FA7", border_hex: "#C2457D", text_hex: "#FFFFFF" },
+    // Exact in-game 《星布谷地》 music floor tile palette (do -> re -> mi -> fa -> so -> la -> ti -> do')
+    TileSpec { index: 0, midi_pitch: 60, cn_name: "哆", cn_short: "哆", solfege: "Do", jianpu: "1", note_name: "C4", color_hex: "#D589B8", border_hex: "#A85E8C", text_hex: "#FFFFFF" },
+    TileSpec { index: 1, midi_pitch: 62, cn_name: "唻", cn_short: "唻", solfege: "Re", jianpu: "2", note_name: "D4", color_hex: "#9586C9", border_hex: "#6B5CA3", text_hex: "#FFFFFF" },
+    TileSpec { index: 2, midi_pitch: 64, cn_name: "咪", cn_short: "咪", solfege: "Mi", jianpu: "3", note_name: "E4", color_hex: "#78B2DF", border_hex: "#4C86B8", text_hex: "#FFFFFF" },
+    TileSpec { index: 3, midi_pitch: 65, cn_name: "发", cn_short: "发", solfege: "Fa", jianpu: "4", note_name: "F4", color_hex: "#74B88A", border_hex: "#4B8F62", text_hex: "#FFFFFF" },
+    TileSpec { index: 4, midi_pitch: 67, cn_name: "嗦", cn_short: "嗦", solfege: "Sol", jianpu: "5", note_name: "G4", color_hex: "#C7CE6B", border_hex: "#98A03F", text_hex: "#32380B" },
+    TileSpec { index: 5, midi_pitch: 69, cn_name: "啦", cn_short: "啦", solfege: "La", jianpu: "6", note_name: "A4", color_hex: "#DFD7A6", border_hex: "#B1A66E", text_hex: "#3E3818" },
+    TileSpec { index: 6, midi_pitch: 71, cn_name: "西", cn_short: "西", solfege: "Ti", jianpu: "7", note_name: "B4", color_hex: "#F5CE62", border_hex: "#CA9E2D", text_hex: "#453204" },
+    TileSpec { index: 7, midi_pitch: 72, cn_name: "高音哆", cn_short: "哆↑", solfege: "Do'", jianpu: "1̇", note_name: "C5", color_hex: "#E58B8B", border_hex: "#BD5E5E", text_hex: "#FFFFFF" },
 ];
 
 pub fn target_pitch_to_index(pitch: i32) -> Option<usize> {
@@ -133,6 +134,10 @@ pub struct ConversionConfig {
     pub clip_start_sec: f64,
     pub clip_end_sec: Option<f64>,
     pub trim_leading_silence: bool,
+    #[serde(default)]
+    pub pitch_min: Option<u8>,
+    #[serde(default)]
+    pub pitch_max: Option<u8>,
 
     pub speed_mode: String,        // "walk" | "run"
     pub allow_half_grid: bool,     // true -> 0.5, false -> 1.0
@@ -149,6 +154,8 @@ pub struct ConversionConfig {
     pub chord_policy: String,      // "loudest" | "smart_melody" | "highest" | "lowest"
     pub min_melody_velocity: u8,
     pub filter_accompaniment: bool,
+    #[serde(default)]
+    pub filter_leap_accompaniment: bool,
     pub octave_policy: String,     // "fold" | "clamp" | "skip"
     pub accidental_policy: String, // "snap" | "skip"
     pub collision_policy: String,  // "keep_highest" | "push_right"
@@ -161,6 +168,8 @@ impl Default for ConversionConfig {
             clip_start_sec: 0.0,
             clip_end_sec: None,
             trim_leading_silence: true,
+            pitch_min: None,
+            pitch_max: None,
             speed_mode: "walk".into(),
             allow_half_grid: true,
             auto_tiles_per_beat: true,
@@ -170,9 +179,10 @@ impl Default for ConversionConfig {
             dual_harmony_policy: "second_highest".into(),
             auto_transpose: true,
             manual_transpose: 0,
-            chord_policy: "loudest".into(),
+            chord_policy: "smart_melody".into(),
             min_melody_velocity: 0,
             filter_accompaniment: true,
+            filter_leap_accompaniment: false,
             octave_policy: "fold".into(),
             accidental_policy: "snap".into(),
             collision_policy: "keep_highest".into(),
@@ -273,6 +283,8 @@ pub struct ConversionStats {
     pub collision_count: usize,
     pub filtered_accomp_count: usize,
     pub filtered_low_vel_count: usize,
+    pub filtered_pitch_band_count: usize,
+    pub filtered_leap_count: usize,
     pub tile_counts: [usize; 8],
     pub vel_min: u8,
     pub vel_max: u8,
@@ -830,6 +842,106 @@ pub fn rebuild_result_stats(result: &mut ConversionResult) {
     result.estimated_duration_sec = total_len / tps;
 }
 
+/// Prune brief off-beat cross-octave accompaniment spikes (e.g., interleaved left-hand arpeggios
+/// that jump >= 13 semitones away from the surrounding melody stream and immediately jump back).
+fn filter_interleaved_leap_accompaniment(
+    pairs: Vec<(Vec<MidiNote>, MidiNote)>,
+) -> (Vec<(Vec<MidiNote>, MidiNote)>, usize) {
+    let n = pairs.len();
+    if n < 4 {
+        return (pairs, 0);
+    }
+
+    // Compute local median pitch over a 7-note neighborhood (robust to 1-2 interleaved spikes!)
+    let mut local_anchor = vec![0i32; n];
+    for i in 0..n {
+        let lo = i.saturating_sub(3);
+        let hi = (i + 4).min(n);
+        let mut win: Vec<i32> = pairs[lo..hi].iter().map(|(_, m)| m.pitch as i32).collect();
+        win.sort_unstable();
+        // Slight bias toward upper-median (index ~60%) since right-hand melody typically sits higher than LH arpeggios
+        let pick_idx = ((win.len() * 3) / 5).min(win.len() - 1);
+        local_anchor[i] = win[pick_idx];
+    }
+
+    let mut kept = Vec::with_capacity(n);
+    let mut removed = 0usize;
+    for (i, item) in pairs.into_iter().enumerate() {
+        let p = item.1.pitch as i32;
+        let anchor = local_anchor[i];
+        let diff = (p - anchor).abs();
+        let is_low_spike = (anchor - p) >= 13;
+        let is_extreme_spike = diff >= 17;
+        if is_low_spike || is_extreme_spike {
+            removed += 1;
+        } else {
+            kept.push(item);
+        }
+    }
+    (kept, removed)
+}
+
+/// Find the best 1-octave (12-semitone) pitch band `[lo, lo + 12]` inside the current time clip
+/// that maximizes salient melody note coverage & diatonic concentration for nearly lossless 8-tile mapping.
+pub fn suggest_one_octave_band(song: &MidiSong, config: &ConversionConfig) -> Option<(u8, u8)> {
+    let clip_start = config.clip_start_sec.max(0.0);
+    let clip_end = config
+        .clip_end_sec
+        .map(|e| e.min(song.duration_sec))
+        .unwrap_or(song.duration_sec)
+        .max(clip_start);
+    let notes = song.get_notes(config.track_index, clip_start, Some(clip_end), true);
+    if notes.is_empty() {
+        return None;
+    }
+
+    let min_p = notes.iter().map(|n| n.pitch).min().unwrap_or(60);
+    let max_p = notes.iter().map(|n| n.pitch).max().unwrap_or(72);
+    if max_p.saturating_sub(min_p) <= 12 {
+        return Some((min_p, max_p));
+    }
+
+    // Group onsets so a single thick chord doesn't outweigh a continuous melodic line
+    let groups = group_chords(&notes, 0.035);
+    let p_range = (max_p - min_p).max(1) as f64;
+    let mut best_lo = min_p;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for lo in min_p..=(max_p.saturating_sub(12)) {
+        let hi = lo + 12;
+        let mut score = 0.0f64;
+        let mut covered_onsets = 0usize;
+        let mut distinct_pitches = [false; 13];
+
+        for g in &groups {
+            // Best note inside this 1-octave window for this onset group
+            if let Some(best_n) = g
+                .iter()
+                .filter(|n| n.pitch >= lo && n.pitch <= hi)
+                .max_by(|a, b| a.velocity.cmp(&b.velocity).then(a.pitch.cmp(&b.pitch)))
+            {
+                covered_onsets += 1;
+                distinct_pitches[(best_n.pitch - lo) as usize] = true;
+                let rel_pitch = (best_n.pitch - min_p) as f64 / p_range;
+                let vel_w = 0.65 + 0.55 * (best_n.velocity as f64 / 127.0);
+                // Prefer upper singing register over low left-hand bass accompaniment
+                let reg_w = 0.72 + 0.58 * rel_pitch;
+                score += vel_w * reg_w;
+            }
+        }
+        let diversity = distinct_pitches.iter().filter(|&&b| b).count() as f64;
+        // Gentle reward for having genuine melodic movement (3..8 distinct pitches) rather than a 1-note bass pedal
+        let div_bonus = (diversity.min(7.0) / 7.0) * (covered_onsets as f64) * 0.28;
+        let total = score + div_bonus;
+        if total > best_score {
+            best_score = total;
+            best_lo = lo;
+        }
+    }
+
+    Some((best_lo, (best_lo + 12).min(127)))
+}
+
 pub fn convert_midi_to_tiles(song: &MidiSong, config: &ConversionConfig) -> ConversionResult {
     let clip_start = config.clip_start_sec.max(0.0);
     let clip_end = config
@@ -838,7 +950,24 @@ pub fn convert_midi_to_tiles(song: &MidiSong, config: &ConversionConfig) -> Conv
         .unwrap_or(song.duration_sec)
         .max(clip_start);
 
-    let clip_notes = song.get_notes(config.track_index, clip_start, Some(clip_end), true);
+    let raw_clip_notes = song.get_notes(config.track_index, clip_start, Some(clip_end), true);
+    let mut filtered_pitch_band_count = 0usize;
+    let clip_notes: Vec<MidiNote> = if config.pitch_min.is_some() || config.pitch_max.is_some() {
+        let p_lo = config.pitch_min.unwrap_or(0);
+        let p_hi = config.pitch_max.unwrap_or(127).max(p_lo);
+        raw_clip_notes
+            .into_iter()
+            .filter(|n| {
+                let keep = n.pitch >= p_lo && n.pitch <= p_hi;
+                if !keep {
+                    filtered_pitch_band_count += 1;
+                }
+                keep
+            })
+            .collect()
+    } else {
+        raw_clip_notes
+    };
     let vel_min = clip_notes.iter().map(|n| n.velocity).min().unwrap_or(0);
     let vel_max = clip_notes.iter().map(|n| n.velocity).max().unwrap_or(0);
 
@@ -890,6 +1019,13 @@ pub fn convert_midi_to_tiles(song: &MidiSong, config: &ConversionConfig) -> Conv
         selected_pairs = kept;
     }
 
+    let mut filtered_leap_count = 0usize;
+    if config.filter_leap_accompaniment {
+        let (kept, dropped) = filter_interleaved_leap_accompaniment(selected_pairs);
+        selected_pairs = kept;
+        filtered_leap_count = dropped;
+    }
+
     let melody: Vec<MidiNote> = selected_pairs.iter().map(|(_, m)| m.clone()).collect();
     let suggested_transpose = find_best_transpose(&melody);
     let eff_transpose = if config.auto_transpose {
@@ -902,6 +1038,8 @@ pub fn convert_midi_to_tiles(song: &MidiSong, config: &ConversionConfig) -> Conv
         input_melody_notes: melody.len(),
         filtered_accomp_count,
         filtered_low_vel_count,
+        filtered_pitch_band_count,
+        filtered_leap_count,
         vel_min,
         vel_max,
         ..Default::default()
@@ -1586,5 +1724,38 @@ mod tests {
         assert_eq!(res.stats.placed_primary_tiles, orig_cnt - 1);
         assert!(edit_set_tile(&mut res, 0, "primary", 7));
         assert_eq!(res.stats.placed_primary_tiles, orig_cnt);
+    }
+
+    #[test]
+    fn test_pitch_band_one_octave_and_leap_filter() {
+        let song = build_sample_song("ode");
+        // Ode has melody in 60..72 and bass in 48..53
+        let cfg_all = ConversionConfig {
+            track_index: None,
+            ..Default::default()
+        };
+        let (lo, hi) = suggest_one_octave_band(&song, &cfg_all).expect("one octave band");
+        assert!(hi - lo <= 12);
+        assert!(lo >= 58, "expected upper melody band, got {lo}..{hi}");
+
+        let cfg_band = ConversionConfig {
+            track_index: None,
+            pitch_min: Some(65),
+            pitch_max: Some(72),
+            ..Default::default()
+        };
+        let res = convert_midi_to_tiles(&song, &cfg_band);
+        assert_eq!(res.stats.filtered_pitch_band_count, 17); // 16 bass notes + 1 low C4 filtered out!
+        assert_eq!(res.stats.folded_count, 0); // strictly inside 1 octave -> zero octave folding!
+        assert!((res.stats.exact_ratio - 1.0).abs() < 1e-6);
+
+        // Test leap filter on interleaved low spikes
+        let cfg_leap = ConversionConfig {
+            track_index: None,
+            filter_leap_accompaniment: true,
+            ..Default::default()
+        };
+        let res_leap = convert_midi_to_tiles(&song, &cfg_leap);
+        assert!(res_leap.stats.placed_primary_tiles > 40);
     }
 }

@@ -282,6 +282,19 @@ fn istft_single_chunk(
 pub fn separate_vocals_mdx<F>(
     left: &[f32],
     right: &[f32],
+    on_progress: F,
+) -> Result<(Vec<f32>, Vec<f32>), String>
+where
+    F: FnMut(f32, &str),
+{
+    separate_vocals_mdx_range(left, right, 0.04, 0.64, on_progress)
+}
+
+pub fn separate_vocals_mdx_range<F>(
+    left: &[f32],
+    right: &[f32],
+    progress_start: f32,
+    progress_end: f32,
     mut on_progress: F,
 ) -> Result<(Vec<f32>, Vec<f32>), String>
 where
@@ -294,7 +307,7 @@ where
 
     let model_path = locate_file_candidates("UVR-MDX-NET-Voc_FT.onnx")
         .ok_or_else(|| "未找到人声分离模型 UVR-MDX-NET-Voc_FT.onnx（应位于 models/ 目录）".to_string())?;
-    on_progress(0.04, "正在加载人声分离模型 (UVR MDX-Net)...");
+    on_progress(progress_start, "正在加载人声分离模型 (UVR MDX-Net)...");
     let mut session = load_session(&model_path)?;
     let input_name = session.inputs[0].name.clone();
     let output_name = session.outputs[0].name.clone();
@@ -318,8 +331,11 @@ where
     let mut out_l = vec![0.0f32; n];
     let mut out_r = vec![0.0f32; n];
 
+    let loop_start = progress_start + (progress_end - progress_start) * 0.08;
+    let loop_span = (progress_end - loop_start).max(0.01);
+
     for c in 0..total_chunks {
-        let pct = 0.08 + 0.54 * (c as f32 / total_chunks as f32);
+        let pct = loop_start + loop_span * (c as f32 / total_chunks as f32);
         on_progress(
             pct,
             &format!("AI 正在分离人声 ({}/{})...", c + 1, total_chunks),
@@ -349,8 +365,31 @@ where
         out_r[dst_start..dst_start + copy_len].copy_from_slice(&voc_r[margin..margin + copy_len]);
     }
 
-    on_progress(0.64, "人声分离完成，准备识别主旋律音符...");
+    on_progress(progress_end, "人声分离完成");
     Ok((out_l, out_r))
+}
+
+/// Standalone Stage-1 vocal separation on a selected clip range so users can preview before transcribing.
+pub fn separate_audio_clip_vocals<F>(
+    audio: &DecodedAudio,
+    start_sec: f64,
+    end_sec: f64,
+    mut on_progress: F,
+) -> Result<(Vec<f32>, Vec<f32>, f64, f64), String>
+where
+    F: FnMut(f32, &str),
+{
+    let s = start_sec.max(0.0).min(audio.duration_sec);
+    let e = end_sec.max(s + 0.5).min(audio.duration_sec);
+    let (clip_l, clip_r) = audio.slice_range(s, e);
+    if clip_l.len() < WORK_SAMPLE_RATE as usize / 2 {
+        return Err("选中的音频片段过短（至少需要 0.5 秒）".into());
+    }
+    let (vl, vr) = separate_vocals_mdx_range(&clip_l, &clip_r, 0.04, 0.98, |p, msg| {
+        on_progress(p, msg);
+    })?;
+    on_progress(1.0, "人声分离完成，可直接试听对比！");
+    Ok((vl, vr, s, e))
 }
 
 // ======================================================================
@@ -727,9 +766,23 @@ fn estimate_bpm_from_notes(notes: &[RawDetectedNote]) -> f64 {
 }
 
 /// Full end-to-end audio clip -> MidiSong transcription (+ optional isolated vocal clip return).
+#[allow(dead_code)]
 pub fn transcribe_audio_clip<F>(
     audio: &DecodedAudio,
     opts: &TranscribeOptions,
+    on_progress: F,
+) -> Result<(MidiSong, Option<(Vec<f32>, Vec<f32>)>), String>
+where
+    F: FnMut(f32, &str),
+{
+    transcribe_audio_clip_with_cache(audio, opts, None, on_progress)
+}
+
+/// Audio clip -> MidiSong transcription, optionally reusing already-separated vocals to skip UVR.
+pub fn transcribe_audio_clip_with_cache<F>(
+    audio: &DecodedAudio,
+    opts: &TranscribeOptions,
+    cached_vocals: Option<(Vec<f32>, Vec<f32>)>,
     mut on_progress: F,
 ) -> Result<(MidiSong, Option<(Vec<f32>, Vec<f32>)>), String>
 where
@@ -743,16 +796,21 @@ where
     }
 
     let vocal_mode = opts.mode == "vocal_melody";
-    let (target_l, target_r, separated_vocals) = if vocal_mode {
-        let (vl, vr) = separate_vocals_mdx(&clip_l, &clip_r, |p, msg| on_progress(p, msg))?;
-        (vl.clone(), vr.clone(), Some((vl, vr)))
+    let (target_l, target_r, separated_vocals, reused_cache) = if vocal_mode {
+        if let Some((vl, vr)) = cached_vocals {
+            on_progress(0.08, "复用已分离人声，跳过分离直接识别旋律...");
+            (vl.clone(), vr.clone(), Some((vl, vr)), true)
+        } else {
+            let (vl, vr) = separate_vocals_mdx(&clip_l, &clip_r, |p, msg| on_progress(p, msg))?;
+            (vl.clone(), vr.clone(), Some((vl, vr)), false)
+        }
     } else {
         on_progress(0.08, "正在重采样音频至 22.05 kHz...");
-        (clip_l, clip_r, None)
+        (clip_l, clip_r, None, false)
     };
 
     let mono_22k = stereo_44100_to_mono_22050(&target_l, &target_r);
-    let p_start = if vocal_mode { 0.66 } else { 0.15 };
+    let p_start = if vocal_mode && !reused_cache { 0.66 } else { 0.15 };
     let (note_mat, onset_mat) =
         run_basic_pitch_matrices(&mono_22k, p_start, 0.92, |p, msg| on_progress(p, msg))?;
 
@@ -887,6 +945,17 @@ pub fn export_song_to_midi_bytes(song: &MidiSong) -> Result<Vec<u8>, String> {
     let mut tracks: Vec<Track> = Vec::new();
     let mut track_keys: Vec<usize> = by_track.keys().copied().collect();
     track_keys.sort_unstable();
+    let track_name_bufs: Vec<Vec<u8>> = track_keys
+        .iter()
+        .map(|&t_key| {
+            song.tracks
+                .iter()
+                .find(|t| t.index == t_key)
+                .map(|t| t.name.chars().filter(|c| c.is_ascii()).collect::<String>())
+                .unwrap_or_default()
+                .into_bytes()
+        })
+        .collect();
 
     if track_keys.is_empty() {
         track0.push(TrackEvent {
@@ -901,6 +970,13 @@ pub fn export_song_to_midi_bytes(song: &MidiSong) -> Result<Vec<u8>, String> {
             } else {
                 Vec::new()
             };
+
+            if !track_name_bufs[i].is_empty() {
+                trk.push(TrackEvent {
+                    delta: u28::new(0),
+                    kind: TrackEventKind::Meta(MetaMessage::TrackName(&track_name_bufs[i])),
+                });
+            }
 
             let mut events: Vec<(u64, u8, u8, u8, bool)> = Vec::new();
             for n in &by_track[&t_key] {

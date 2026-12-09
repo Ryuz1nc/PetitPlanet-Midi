@@ -34,7 +34,13 @@ const app = {
 
   // Canvas drag states
   trimDrag: null,
+  trimZoomed: false,
+  trimViewStart: 0,
+  trimViewEnd: 0,
+  trimExpanded: true,
   minimapDragging: false,
+  appInfo: null,
+  latestReleaseUrl: null,
 
   // AI Audio-to-MIDI Studio state
   audioInfo: null, // { name, path, duration_sec, peaks, model_status, has_isolated_vocals }
@@ -43,7 +49,18 @@ const app = {
   audioAiMode: "piano",
   audioBusy: false,
   waveDrag: null,
+  vocalView: null, // { start_sec, end_sec, duration_sec, peaks }
+  waveViewMode: "overlay", // "original" | "overlay" | "vocals"
   previewSrc: null,
+  previewBuffer: null,
+  previewKind: "none", // "none" | "original" | "vocals"
+  previewPlaying: false,
+  previewStartCtxTime: 0,
+  previewOffsetSec: 0,
+  previewDuration: 0,
+  previewClipStart: 0,
+  previewRafId: null,
+  scrubbingAudioPreview: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -241,6 +258,21 @@ async function playTiles(startSec = 0) {
   }
 }
 
+async function playVocalsForSong(startSec = 0) {
+  if (!app.state?.has_isolated_vocals) { showToast("当前曲目没有关联的分离人声"); return; }
+  stopPlayback(false);
+  try {
+    const resp = await invoke("render_audio_vocals_for_song");
+    if (!resp.wav_base64) return;
+    app.curBuffer = await decodeBase64Wav(resp.wav_base64);
+    app.playDuration = resp.duration_sec;
+    app.playMode = "vocals";
+    startBufferFrom(startSec);
+  } catch (e) {
+    showToast(`试听分离人声失败: ${e}`);
+  }
+}
+
 function startPlayheadLoop() {
   if (app.rafId) cancelAnimationFrame(app.rafId);
   const tick = () => {
@@ -257,6 +289,9 @@ function startPlayheadLoop() {
         app.playheadSongSec = res.clip_origin_sec + cur * res.tempo_ratio;
         app.playheadPosTiles = cur * res.effective_tiles_per_sec;
         autoScrollToPosTiles(app.playheadPosTiles, true);
+      } else if (app.playMode === "vocals") {
+        app.playheadSongSec = res.clip_origin_sec + cur;
+        app.playheadPosTiles = (cur * res.effective_tiles_per_sec) / Math.max(0.25, res.tempo_ratio);
       } else {
         const ratio = $("chkSyncOrigSpeed").checked ? res.tempo_ratio : 1.0;
         app.playheadSongSec = res.clip_origin_sec + cur * ratio;
@@ -282,7 +317,7 @@ function updateTransportUI() {
     if (!app.scrubbingProgress) $("rngProgress").value = 0;
     $("timeReadout").textContent = `00:00.0 / ${fmtTime(app.state?.result?.estimated_duration_sec || 0)}`;
   } else {
-    const tag = app.playMode === "original" ? "原曲" : "踩砖";
+    const tag = app.playMode === "original" ? "原曲" : (app.playMode === "vocals" ? "人声" : "踩砖");
     const st = app.playState === "playing" ? "播放中" : "已暂停";
     $("playStatus").textContent = `${tag} · ${st}`;
   }
@@ -340,6 +375,13 @@ function applyState(newState, keepSelection = false) {
   app.state = newState;
   const { song, config, result, can_undo, can_redo, manual_edit_count } = newState;
 
+  const songKey = song ? `${song.name}|${song.duration_sec}` : "";
+  if (songKey !== app.lastSongKey) {
+    app.lastSongKey = songKey;
+    app.trimZoomed = false;
+    updateTrimZoomButtons();
+  }
+
   if (!keepSelection || !result?.steps?.length) {
     app.selectedSlot = -1;
     app.selectedLane = "primary";
@@ -393,9 +435,11 @@ function applyState(newState, keepSelection = false) {
     $("inpMinVel").value = String(config.min_melody_velocity);
     $("chkFilterAccomp").checked = config.filter_accompaniment;
     $("chkFilterAccomp").disabled = config.chord_policy !== "smart_melody";
+    $("chkFilterLeap").checked = !!config.filter_leap_accompaniment;
     $("selOctave").value = config.octave_policy;
     $("selAccidental").value = config.accidental_policy;
     $("selCollision").value = config.collision_policy;
+    updatePitchBandUI();
 
     const isDual = config.layout_mode === "dual";
     $("btnSingle").classList.toggle("active", !isDual);
@@ -407,6 +451,7 @@ function applyState(newState, keepSelection = false) {
     $("btnUndo").disabled = !can_undo;
     $("btnRedo").disabled = !can_redo;
     $("btnResetEdits").classList.toggle("hidden", manual_edit_count === 0);
+    $("btnPlayVocals").classList.toggle("hidden", !newState.has_isolated_vocals);
 
     if (result) {
       const diffPct = (result.tempo_ratio - 1) * 100;
@@ -420,6 +465,8 @@ function applyState(newState, keepSelection = false) {
       fitEl.className = `pill ${exactPct >= 75 ? "pill-success" : "pill-warn"}`;
 
       const hints = [`推荐 ${result.suggested_transpose >= 0 ? "+" : ""}${result.suggested_transpose}`];
+      if (result.stats.filtered_pitch_band_count) hints.push(`框滤 ${result.stats.filtered_pitch_band_count}`);
+      if (result.stats.filtered_leap_count) hints.push(`滤大跳 ${result.stats.filtered_leap_count}`);
       if (result.stats.filtered_low_vel_count) hints.push(`滤低响 ${result.stats.filtered_low_vel_count}`);
       if (result.stats.filtered_accomp_count) hints.push(`滤伴奏 ${result.stats.filtered_accomp_count}`);
       if (result.stats.folded_count) hints.push(`折叠 ${result.stats.folded_count}`);
@@ -492,11 +539,14 @@ function updateSelectionHint() {
 
 function readConfigFromUI() {
   const trackVal = $("selTrack").value;
+  const curCfg = app.state?.config;
   return {
     track_index: trackVal === "" ? null : Number(trackVal),
     clip_start_sec: Number($("inpStartSec").value) || 0,
     clip_end_sec: Number($("inpEndSec").value) || null,
     trim_leading_silence: $("chkTrimSilence").checked,
+    pitch_min: curCfg?.pitch_min ?? null,
+    pitch_max: curCfg?.pitch_max ?? null,
     speed_mode: $("btnRun").classList.contains("active") ? "run" : "walk",
     allow_half_grid: $("chkHalfGrid").checked,
     auto_tiles_per_beat: $("chkAutoTpb").checked,
@@ -509,6 +559,7 @@ function readConfigFromUI() {
     chord_policy: $("selChordPolicy").value,
     min_melody_velocity: Number($("inpMinVel").value) || 0,
     filter_accompaniment: $("chkFilterAccomp").checked,
+    filter_leap_accompaniment: $("chkFilterLeap").checked,
     octave_policy: $("selOctave").value,
     accidental_policy: $("selAccidental").value,
     collision_policy: $("selCollision").value,
@@ -551,22 +602,126 @@ function drawRoundRect(ctx, x, y, w, h, r) {
 }
 
 // ======================================================================
-// 1. Mini Piano-Roll Clip Trimmer Canvas
+// 1. 2D Piano-Roll Time & Pitch-Band Trimmer Canvas (with Zoom & Expand)
 // ======================================================================
-const TRIM_L = 12;
-const TRIM_R = 12;
+const TRIM_L = 36;
+const TRIM_R = 14;
 const TRIM_TOP = 20;
-const TRIM_BOT = 8;
+const TRIM_BOT = 10;
+
+function getTrimmerViewRange() {
+  const dur = Math.max(0.001, app.state?.song?.duration_sec || 1);
+  if (app.trimZoomed && app.trimViewEnd > app.trimViewStart + 0.1) {
+    return {
+      vStart: Math.max(0, Math.min(dur - 0.1, app.trimViewStart)),
+      vEnd: Math.max(0.1, Math.min(dur, app.trimViewEnd)),
+    };
+  }
+  return { vStart: 0, vEnd: dur };
+}
+
+function getTrimmerPitchBounds() {
+  const notes = app.state?.song?.piano_notes || [];
+  const { vStart, vEnd } = getTrimmerViewRange();
+  let minP = 48, maxP = 84;
+  if (notes.length) {
+    // When zoomed to selection, focus pitch bounds on visible notes (+ current pitch band) for crisp vertical clarity!
+    const visible = app.trimZoomed
+      ? notes.filter((n) => n.end_sec >= vStart && n.start_sec <= vEnd)
+      : notes;
+    const src = visible.length ? visible : notes;
+    minP = Infinity; maxP = -Infinity;
+    for (const n of src) {
+      if (n.pitch < minP) minP = n.pitch;
+      if (n.pitch > maxP) maxP = n.pitch;
+    }
+    const cfg = app.state?.config;
+    if (cfg?.pitch_min != null) minP = Math.min(minP, cfg.pitch_min);
+    if (cfg?.pitch_max != null) maxP = Math.max(maxP, cfg.pitch_max);
+    if (maxP - minP < 14) { minP -= 4; maxP += 4; }
+    minP = Math.max(0, minP - 2);
+    maxP = Math.min(127, maxP + 2);
+  }
+  return { minP, maxP };
+}
+
+function updatePitchBandUI() {
+  const cfg = app.state?.config;
+  const pill = $("pitchBandPill");
+  const resetBtn = $("btnResetPitchBand");
+  const nudgeGrp = $("pitchNudgeGroup");
+  if (!cfg || (cfg.pitch_min == null && cfg.pitch_max == null)) {
+    pill.textContent = "全音域";
+    pill.className = "pill pill-info";
+    resetBtn.classList.add("hidden");
+    nudgeGrp.classList.add("hidden");
+    return;
+  }
+  const { minP, maxP } = getTrimmerPitchBounds();
+  const lo = cfg.pitch_min ?? minP;
+  const hi = cfg.pitch_max ?? maxP;
+  const span = Math.max(0, hi - lo);
+  if (span <= 12) {
+    pill.textContent = `${midiName(lo)} ~ ${midiName(hi)} (${span}半音 ✓)`;
+    pill.className = "pill pill-success";
+  } else {
+    pill.textContent = `${midiName(lo)} ~ ${midiName(hi)} (${span}半音)`;
+    pill.className = "pill pill-warn";
+  }
+  resetBtn.classList.remove("hidden");
+  nudgeGrp.classList.remove("hidden");
+}
+
+function updateTrimZoomButtons() {
+  $("btnTrimZoom").classList.toggle("btn-toggle-active", app.trimZoomed);
+  $("btnTrimZoom").textContent = app.trimZoomed ? "🔍 恢复全曲" : "🔍 聚焦片段";
+  $("btnTrimExpand").classList.toggle("btn-toggle-active", app.trimExpanded);
+  $("btnTrimExpand").textContent = app.trimExpanded ? "⤡ 收起" : "⤢ 展开";
+  $("trimmerWrap").classList.toggle("expanded", app.trimExpanded);
+  if ($("chkSettingsExpandTrim")) $("chkSettingsExpandTrim").checked = app.trimExpanded;
+}
+
+function focusTrimmerOnClip() {
+  const song = app.state?.song;
+  if (!song) return;
+  const dur = Math.max(0.5, song.duration_sec);
+  const clipS = app.state.config.clip_start_sec;
+  const clipE = app.state.config.clip_end_sec ?? dur;
+  const span = Math.max(2.0, clipE - clipS);
+  const margin = Math.max(2.0, span * 0.18);
+  app.trimViewStart = Math.max(0, clipS - margin);
+  app.trimViewEnd = Math.min(dur, clipE + margin);
+  if (app.trimViewEnd - app.trimViewStart >= dur * 0.94) {
+    app.trimZoomed = false;
+    app.trimViewStart = 0;
+    app.trimViewEnd = dur;
+  }
+}
 
 function trimSecToX(sec, w) {
-  const dur = Math.max(0.001, app.state?.song?.duration_sec || 1);
-  return TRIM_L + Math.max(0, Math.min(1, sec / dur)) * (w - TRIM_L - TRIM_R);
+  const { vStart, vEnd } = getTrimmerViewRange();
+  const span = Math.max(0.001, vEnd - vStart);
+  return TRIM_L + ((sec - vStart) / span) * (w - TRIM_L - TRIM_R);
 }
 
 function trimXToSec(x, w) {
-  const dur = app.state?.song?.duration_sec || 0;
+  const { vStart, vEnd } = getTrimmerViewRange();
   const ratio = Math.max(0, Math.min(1, (x - TRIM_L) / Math.max(1, w - TRIM_L - TRIM_R)));
-  return ratio * dur;
+  return vStart + ratio * (vEnd - vStart);
+}
+
+function trimPitchToY(pitch, h, bounds) {
+  const trackH = Math.max(10, h - TRIM_TOP - TRIM_BOT);
+  const span = Math.max(1, bounds.maxP - bounds.minP);
+  const ratio = (pitch - bounds.minP) / span;
+  return TRIM_TOP + 6 + (1 - Math.max(0, Math.min(1, ratio))) * (trackH - 12);
+}
+
+function trimYToPitch(y, h, bounds) {
+  const trackH = Math.max(10, h - TRIM_TOP - TRIM_BOT);
+  const span = Math.max(1, bounds.maxP - bounds.minP);
+  const ratio = 1 - (y - (TRIM_TOP + 6)) / Math.max(1, trackH - 12);
+  return Math.round(Math.max(bounds.minP, Math.min(bounds.maxP, bounds.minP + ratio * span)));
 }
 
 function renderTrimmer() {
@@ -583,21 +738,62 @@ function renderTrimmer() {
 
   const trackW = w - TRIM_L - TRIM_R;
   const trackH = h - TRIM_TOP - TRIM_BOT;
-  const clipS = app.state.config.clip_start_sec;
-  const clipE = app.state.config.clip_end_sec ?? song.duration_sec;
+  const cfg = app.state.config;
+  const clipS = cfg.clip_start_sec;
+  const clipE = cfg.clip_end_sec ?? song.duration_sec;
+  const { vStart, vEnd } = getTrimmerViewRange();
+  const bounds = getTrimmerPitchBounds();
+  const hasPitchBand = cfg.pitch_min != null || cfg.pitch_max != null;
+  const pLo = cfg.pitch_min ?? bounds.minP;
+  const pHi = cfg.pitch_max ?? bounds.maxP;
+  const inOneOctave = hasPitchBand && (pHi - pLo) <= 12;
 
-  // Bar lines
-  const totalBars = Math.max(1, Math.floor(song.total_bars));
-  const pxPerBar = trackW / totalBars;
-  const step = pxPerBar < 10 ? 8 : pxPerBar < 20 ? 4 : pxPerBar < 38 ? 2 : 1;
+  // Alternating subtle octave bands & horizontal C-note guides for crystal-clear pitch reading
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(TRIM_L, TRIM_TOP, trackW, trackH);
+  ctx.clip();
+  const firstBandC = Math.floor(bounds.minP / 12) * 12;
+  for (let cp = firstBandC; cp <= bounds.maxP; cp += 12) {
+    const octIdx = Math.floor(cp / 12);
+    if (octIdx % 2 === 0) {
+      const yTop = trimPitchToY(Math.min(bounds.maxP, cp + 12), h, bounds);
+      const yBot = trimPitchToY(Math.max(bounds.minP, cp), h, bounds);
+      ctx.fillStyle = dark ? "rgba(148, 163, 184, 0.045)" : "rgba(15, 23, 42, 0.028)";
+      ctx.fillRect(TRIM_L, yTop, trackW, Math.max(0, yBot - yTop));
+    }
+  }
+  ctx.restore();
 
-  ctx.font = "11px 'Microsoft YaHei UI', sans-serif";
+  ctx.font = "10px Consolas, monospace";
   ctx.textBaseline = "middle";
+  ctx.textAlign = "right";
+  const firstC = Math.ceil(bounds.minP / 12) * 12;
+  for (let cp = firstC; cp <= bounds.maxP; cp += 12) {
+    const cy = trimPitchToY(cp, h, bounds);
+    ctx.strokeStyle = dark ? "rgba(148,163,184,0.18)" : "rgba(100,116,139,0.22)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(TRIM_L, cy);
+    ctx.lineTo(TRIM_L + trackW, cy);
+    ctx.stroke();
+
+    ctx.fillStyle = getCss("--text-muted");
+    ctx.fillText(midiName(cp), TRIM_L - 4, cy);
+  }
+  ctx.textAlign = "left";
+
+  // Bar lines inside visible range
+  const visibleBars = Math.max(1, song.bar_points.filter((pt) => pt.sec >= vStart && pt.sec <= vEnd).length);
+  const pxPerBar = trackW / visibleBars;
+  const step = pxPerBar < 10 ? 8 : pxPerBar < 20 ? 4 : pxPerBar < 40 ? 2 : 1;
+
+  ctx.font = "10.5px 'Microsoft YaHei UI', sans-serif";
   for (const pt of song.bar_points) {
-    if (pt.sec > song.duration_sec + 1e-3) break;
+    if (pt.sec < vStart - 1e-3 || pt.sec > vEnd + 1e-3) continue;
     if ((pt.bar - 1) % step !== 0) continue;
     const bx = trimSecToX(pt.sec, w);
-    ctx.strokeStyle = dark ? "rgba(148,163,184,0.12)" : "rgba(100,116,139,0.18)";
+    ctx.strokeStyle = dark ? "rgba(148,163,184,0.11)" : "rgba(100,116,139,0.17)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(bx, TRIM_TOP);
@@ -608,56 +804,104 @@ function renderTrimmer() {
     ctx.fillText(`小节${pt.bar}`, bx + 2, 10);
   }
 
-  // Notes
+  // Notes (clipped cleanly to piano-roll area, brighter & thicker for clarity)
   const notes = song.piano_notes || [];
-  let minP = 48, maxP = 84;
-  if (notes.length) {
-    minP = Infinity; maxP = -Infinity;
-    for (const n of notes) {
-      if (n.pitch < minP) minP = n.pitch;
-      if (n.pitch > maxP) maxP = n.pitch;
-    }
-    if (maxP - minP < 12) { minP -= 4; maxP += 4; }
-  }
-  const span = Math.max(1, maxP - minP);
-  const nh = Math.max(2.2, Math.min(5, (trackH - 8) / Math.max(12, span + 2)));
+  const span = Math.max(1, bounds.maxP - bounds.minP);
+  const nh = Math.max(2.8, Math.min(7.5, (trackH - 12) / Math.max(12, span * 0.92)));
+  const activeColor = inOneOctave ? "#0ea472" : "#3b6ef5";
+  const dimNoteColor = dark ? "rgba(148,163,184,0.28)" : "rgba(100,116,139,0.34)";
 
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(TRIM_L, TRIM_TOP, trackW, trackH);
+  ctx.clip();
   for (const n of notes) {
+    if (n.end_sec < vStart || n.start_sec > vEnd) continue;
     const x1 = trimSecToX(n.start_sec, w);
     const x2 = trimSecToX(n.end_sec, w);
-    const ny = TRIM_TOP + 4 + (1 - (n.pitch - minP) / span) * (trackH - 8 - nh);
-    const inside = n.start_sec >= clipS - 1e-3 && n.start_sec <= clipE + 1e-3;
-    ctx.fillStyle = inside ? "#5c8dff" : (dark ? "rgba(148,163,184,0.28)" : "rgba(148,163,184,0.5)");
-    drawRoundRect(ctx, x1, ny, Math.max(2, x2 - x1), nh, 1.5);
+    const ny = trimPitchToY(n.pitch, h, bounds) - nh * 0.5;
+    const inTime = n.start_sec >= clipS - 1e-3 && n.start_sec <= clipE + 1e-3;
+    const inPitch = !hasPitchBand || (n.pitch >= pLo && n.pitch <= pHi);
+    ctx.fillStyle = (inTime && inPitch) ? activeColor : dimNoteColor;
+    drawRoundRect(ctx, x1, ny, Math.max(2.6, x2 - x1), nh, 1.3);
     ctx.fill();
   }
 
-  // Dim outside
-  const lx = trimSecToX(clipS, w);
-  const rx = trimSecToX(clipE, w);
-  ctx.fillStyle = dark ? "rgba(4, 8, 18, 0.56)" : "rgba(15, 23, 42, 0.14)";
+  // 2D Selection Box coordinates (clamped to viewport)
+  const rawLx = trimSecToX(clipS, w);
+  const rawRx = trimSecToX(clipE, w);
+  const lx = Math.max(TRIM_L, Math.min(TRIM_L + trackW, rawLx));
+  const rx = Math.max(TRIM_L, Math.min(TRIM_L + trackW, rawRx));
+  const ty = hasPitchBand ? Math.max(TRIM_TOP, trimPitchToY(pHi, h, bounds) - nh * 0.55) : TRIM_TOP;
+  const by = hasPitchBand ? Math.min(TRIM_TOP + trackH, trimPitchToY(pLo, h, bounds) + nh * 0.55) : (TRIM_TOP + trackH);
+  const boxW = Math.max(4, rx - lx);
+  const boxH = Math.max(8, by - ty);
+
+  // Dim outside all 4 sides
+  ctx.fillStyle = dark ? "rgba(4, 8, 18, 0.58)" : "rgba(15, 23, 42, 0.14)";
   if (lx > TRIM_L) ctx.fillRect(TRIM_L, TRIM_TOP, lx - TRIM_L, trackH);
   if (rx < TRIM_L + trackW) ctx.fillRect(rx, TRIM_TOP, TRIM_L + trackW - rx, trackH);
+  if (ty > TRIM_TOP) ctx.fillRect(lx, TRIM_TOP, boxW, ty - TRIM_TOP);
+  if (by < TRIM_TOP + trackH) ctx.fillRect(lx, by, boxW, (TRIM_TOP + trackH) - by);
+  ctx.restore();
 
-  // Selected frame
-  ctx.fillStyle = "rgba(79, 124, 255, 0.10)";
-  ctx.fillRect(lx, TRIM_TOP, Math.max(2, rx - lx), trackH);
-  ctx.strokeStyle = "#4f7cff";
+  // Selected 2D frame (drawn outside clip so exterior resize handles are always crisp & easy to grab!)
+  const strokeCol = inOneOctave ? "#10b981" : "#4f7cff";
+  ctx.fillStyle = inOneOctave ? "rgba(16, 185, 129, 0.11)" : "rgba(79, 124, 255, 0.09)";
+  ctx.fillRect(lx, ty, boxW, boxH);
+  ctx.strokeStyle = strokeCol;
   ctx.lineWidth = 2;
-  ctx.strokeRect(lx, TRIM_TOP, Math.max(2, rx - lx), trackH);
+  ctx.strokeRect(lx, ty, boxW, boxH);
 
-  // Handles
-  for (const hx of [lx, rx]) {
-    ctx.fillStyle = "#4f7cff";
-    drawRoundRect(ctx, hx - 4.5, TRIM_TOP + 7, 9, trackH - 14, 4);
+  // Exterior Left & Right time handles (sit on the outside edge so interior stays 100% draggable!)
+  const hh = Math.max(12, Math.min(boxH, 30));
+  const hMidY = ty + (boxH - hh) / 2;
+  if (rawLx >= TRIM_L - 2 && rawLx <= TRIM_L + trackW + 2) {
+    ctx.fillStyle = strokeCol;
+    drawRoundRect(ctx, lx - 6, hMidY, 7, hh, 3);
     ctx.fill();
     ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  if (rawRx >= TRIM_L - 2 && rawRx <= TRIM_L + trackW + 2) {
+    ctx.fillStyle = strokeCol;
+    drawRoundRect(ctx, rx - 1, hMidY, 7, hh, 3);
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1;
     ctx.stroke();
   }
 
+  // Exterior Top & Bottom pitch-band handles (sit OUTSIDE top/bottom so even a 12px-tall 1-octave box can be grabbed cleanly in the middle!)
+  const gripW = Math.max(24, Math.min(boxW - 12, 54));
+  const cx = lx + boxW / 2;
+  ctx.fillStyle = strokeCol;
+  drawRoundRect(ctx, cx - gripW / 2, ty - 6, gripW, 6, 3);
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = strokeCol;
+  drawRoundRect(ctx, cx - gripW / 2, by, gripW, 6, 3);
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Crisp pitch tags beside the top/bottom edges when pitch band is active
+  if (hasPitchBand) {
+    ctx.font = "bold 10px Consolas, monospace";
+    ctx.textBaseline = "middle";
+    const lblX = Math.min(TRIM_L + trackW - 34, lx + 6);
+    ctx.fillStyle = strokeCol;
+    ctx.fillText(midiName(pHi), lblX, Math.max(TRIM_TOP + 6, ty - 8));
+    ctx.fillText(midiName(pLo), lblX, Math.min(h - 6, by + 9));
+  }
+
   // Playhead
-  if (app.playheadSongSec != null && app.playheadSongSec >= 0 && app.playheadSongSec <= song.duration_sec) {
+  if (app.playheadSongSec != null && app.playheadSongSec >= vStart && app.playheadSongSec <= vEnd) {
     const px = trimSecToX(app.playheadSongSec, w);
     ctx.strokeStyle = "#f43f5e";
     ctx.lineWidth = 2;
@@ -1575,10 +1819,51 @@ function wireEvents() {
 
   $("btnTheme").addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    $("btnTheme").textContent = next === "dark" ? "☀" : "🌙";
-    renderAllCanvases();
+    setTheme(cur === "dark" ? "light" : "dark");
+  });
+  $("btnSettings").addEventListener("click", () => openSettingsModal());
+  $("btnCloseSettingsModal").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
+  $("settingsModal").addEventListener("click", (e) => {
+    if (e.target === $("settingsModal")) $("settingsModal").classList.add("hidden");
+  });
+  $("btnSetThemeLight").addEventListener("click", () => setTheme("light"));
+  $("btnSetThemeDark").addEventListener("click", () => setTheme("dark"));
+  $("selSettingsLabelMode").addEventListener("change", () => {
+    $("selLabelMode").value = $("selSettingsLabelMode").value;
+    $("selLabelMode").dispatchEvent(new Event("change"));
+  });
+  $("chkSettingsExpandTrim").addEventListener("change", () => {
+    app.trimExpanded = $("chkSettingsExpandTrim").checked;
+    updateTrimZoomButtons();
+    requestAnimationFrame(() => renderAllCanvases());
+    setTimeout(() => renderAllCanvases(), 180);
+  });
+  $("btnOpenModelsDir").addEventListener("click", async () => {
+    try { await invoke("open_app_folder", { target: "models" }); } catch (e) { showToast(`打开目录失败: ${e}`); }
+  });
+  $("btnOpenAppDir").addEventListener("click", async () => {
+    try { await invoke("open_app_folder", { target: "app" }); } catch (e) { showToast(`打开目录失败: ${e}`); }
+  });
+  $("btnCheckUpdate").addEventListener("click", () => runCheckGithubUpdate());
+  $("btnOpenReleasePage").addEventListener("click", async () => {
+    const url = app.latestReleaseUrl || app.appInfo?.releases_url || "https://github.com/Ryuz1nc/PetitPlanet-Midi/releases";
+    try { await invoke("open_external_url", { url }); } catch (e) { showToast(`打开页面失败: ${e}`); }
+  });
+  $("btnOpenRepo").addEventListener("click", async () => {
+    const url = app.appInfo?.repo_url || "https://github.com/Ryuz1nc/PetitPlanet-Midi";
+    try { await invoke("open_external_url", { url }); } catch (e) { showToast(`打开项目主页失败: ${e}`); }
+  });
+  $("btnOpenReleases").addEventListener("click", async () => {
+    const url = app.appInfo?.releases_url || "https://github.com/Ryuz1nc/PetitPlanet-Midi/releases";
+    try { await invoke("open_external_url", { url }); } catch (e) { showToast(`打开 Releases 失败: ${e}`); }
+  });
+  $("btnOpenIssues").addEventListener("click", async () => {
+    const url = app.appInfo?.issues_url || "https://github.com/Ryuz1nc/PetitPlanet-Midi/issues";
+    try { await invoke("open_external_url", { url }); } catch (e) { showToast(`打开 Issues 失败: ${e}`); }
+  });
+  $("btnSettingsShortcuts").addEventListener("click", () => {
+    $("settingsModal").classList.add("hidden");
+    $("shortcutsModal").classList.remove("hidden");
   });
 
   // Track & conversion controls
@@ -1586,7 +1871,55 @@ function wireEvents() {
   $("chkTrimSilence").addEventListener("change", () => syncConfig());
   $("btnResetClip").addEventListener("click", () => {
     if (!app.state?.song) return;
-    syncConfig({ clip_start_sec: 0, clip_end_sec: app.state.song.duration_sec });
+    app.trimZoomed = false;
+    updateTrimZoomButtons();
+    syncConfig({ clip_start_sec: 0, clip_end_sec: app.state.song.duration_sec, pitch_min: null, pitch_max: null });
+  });
+  $("btnAutoOctaveBand").addEventListener("click", async () => {
+    if (!app.state?.song) return;
+    stopPlayback(true);
+    try {
+      const next = await invoke("auto_one_octave_band");
+      applyState(next, false);
+      if (next.config.pitch_min != null && next.config.pitch_max != null) {
+        showToast(`已锁定 1 八度音域：${midiName(next.config.pitch_min)} ~ ${midiName(next.config.pitch_max)}（按住绿框内可直接上下平移）`);
+      }
+    } catch (e) { showToast(`框选失败: ${e}`); }
+  });
+  $("btnResetPitchBand").addEventListener("click", () => {
+    if (!app.state?.song) return;
+    syncConfig({ pitch_min: null, pitch_max: null });
+  });
+  const nudgePitchBand = (delta) => {
+    const cfg = app.state?.config;
+    if (!cfg || (cfg.pitch_min == null && cfg.pitch_max == null)) return;
+    const { minP, maxP } = getTrimmerPitchBounds();
+    const lo = cfg.pitch_min ?? minP;
+    const hi = cfg.pitch_max ?? maxP;
+    const span = hi - lo;
+    const newLo = Math.max(0, Math.min(127 - span, lo + delta));
+    syncConfig({ pitch_min: newLo, pitch_max: newLo + span });
+  };
+  $("btnPitchUp").addEventListener("click", (e) => nudgePitchBand(e.shiftKey ? 3 : 1));
+  $("btnPitchDown").addEventListener("click", (e) => nudgePitchBand(e.shiftKey ? -3 : -1));
+
+  $("btnTrimZoom").addEventListener("click", () => {
+    if (!app.state?.song) return;
+    if (app.trimZoomed) {
+      app.trimZoomed = false;
+    } else {
+      app.trimZoomed = true;
+      focusTrimmerOnClip();
+    }
+    updateTrimZoomButtons();
+    renderTrimmer();
+  });
+  $("btnTrimExpand").addEventListener("click", () => {
+    app.trimExpanded = !app.trimExpanded;
+    updateTrimZoomButtons();
+    // Re-render after CSS height transition settles
+    requestAnimationFrame(() => renderAllCanvases());
+    setTimeout(() => renderAllCanvases(), 180);
   });
 
   const onClipSecInput = () => {
@@ -1628,6 +1961,7 @@ function wireEvents() {
     showToast(`已自动设定最低响度：${next.config.min_melody_velocity}`);
   });
   $("chkFilterAccomp").addEventListener("change", () => syncConfig());
+  $("chkFilterLeap").addEventListener("change", () => syncConfig());
   $("selOctave").addEventListener("change", () => syncConfig());
   $("selAccidental").addEventListener("change", () => syncConfig());
   $("selCollision").addEventListener("change", () => syncConfig());
@@ -1648,6 +1982,7 @@ function wireEvents() {
 
   $("selLabelMode").addEventListener("change", () => {
     app.labelMode = $("selLabelMode").value;
+    $("selSettingsLabelMode").value = app.labelMode;
     if (app.state?.result) {
       renderTilePads(app.state.tile_specs, app.state.result.stats.tile_counts);
     }
@@ -1661,6 +1996,7 @@ function wireEvents() {
   // Transport buttons
   $("btnPlayOrig").addEventListener("click", () => playOriginal(0));
   $("btnPlayTiles").addEventListener("click", () => playTiles(0));
+  $("btnPlayVocals").addEventListener("click", () => playVocalsForSong(0));
   $("btnPause").addEventListener("click", () => {
     if (app.playState === "playing") pausePlayback();
     else if (app.playState === "paused") resumePlayback();
@@ -1677,17 +2013,93 @@ function wireEvents() {
     }
   });
 
-  // Trimmer mouse interactions
+  // 2D Trimmer mouse interactions (Time X + Pitch Band Y with non-overlapping exterior handles!)
   const trimCvs = $("trimmerCanvas");
+  const getTrimBoxMetrics = (rect) => {
+    const dur = app.state.song.duration_sec;
+    const cfg = app.state.config;
+    const bounds = getTrimmerPitchBounds();
+    const hasBand = cfg.pitch_min != null || cfg.pitch_max != null;
+    const pLo = cfg.pitch_min ?? bounds.minP;
+    const pHi = cfg.pitch_max ?? bounds.maxP;
+    const trackH = Math.max(10, rect.height - TRIM_TOP - TRIM_BOT);
+    const span = Math.max(1, bounds.maxP - bounds.minP);
+    const nh = Math.max(2.8, Math.min(7.5, (trackH - 12) / Math.max(12, span * 0.92)));
+    const lx = Math.max(TRIM_L, Math.min(rect.width - TRIM_R, trimSecToX(cfg.clip_start_sec, rect.width)));
+    const rx = Math.max(TRIM_L, Math.min(rect.width - TRIM_R, trimSecToX(cfg.clip_end_sec ?? dur, rect.width)));
+    const ty = hasBand ? Math.max(TRIM_TOP, trimPitchToY(pHi, rect.height, bounds) - nh * 0.55) : TRIM_TOP;
+    const by = hasBand ? Math.min(TRIM_TOP + trackH, trimPitchToY(pLo, rect.height, bounds) + nh * 0.55) : (TRIM_TOP + trackH);
+    return { dur, bounds, hasBand, pLo, pHi, lx, rx, ty, by };
+  };
+
+  // Hit-testing with exterior resize handles so even a 10px-tall 1-octave box ALWAYS keeps a draggable interior!
+  const hitTestTrimBox = (x, y, m) => {
+    const boxW = Math.max(4, m.rx - m.lx);
+    const boxH = Math.max(8, m.by - m.ty);
+    const insidePadX = Math.min(5, boxW * 0.18);
+    const insidePadY = Math.min(3, boxH * 0.18);
+    const inXSpan = x >= m.lx - 10 && x <= m.rx + 10;
+    const inYSpan = y >= m.ty - 10 && y <= m.by + 10;
+
+    // 1. Exterior Top & Bottom handles (sit above ty and below by!)
+    if (inXSpan && y >= m.ty - 10 && y <= m.ty + insidePadY) return "top";
+    if (inXSpan && y >= m.by - insidePadY && y <= m.by + 10) return "bottom";
+    // 2. Exterior Left & Right handles
+    if (inYSpan && x >= m.lx - 10 && x <= m.lx + insidePadX) return "left";
+    if (inYSpan && x >= m.rx - insidePadX && x <= m.rx + 10) return "right";
+    // 3. Anywhere inside the box = smooth drag (never swallowed by top/bottom handles!)
+    if (x > m.lx + insidePadX && x < m.rx - insidePadX && y > m.ty + insidePadY && y < m.by - insidePadY) {
+      return "move";
+    }
+    return "outside";
+  };
+
+  // Mouse wheel on piano roll: Ctrl+wheel zooms time, plain wheel scrolls time when zoomed!
+  trimCvs.addEventListener("wheel", (e) => {
+    if (!app.state?.song) return;
+    const dur = Math.max(0.5, app.state.song.duration_sec);
+    if (e.ctrlKey) {
+      e.preventDefault();
+      const rect = trimCvs.getBoundingClientRect();
+      const focusSec = trimXToSec(e.clientX - rect.left, rect.width);
+      const { vStart, vEnd } = getTrimmerViewRange();
+      const curSpan = vEnd - vStart;
+      const factor = e.deltaY < 0 ? 0.72 : 1.38;
+      const newSpan = Math.max(3.0, Math.min(dur, curSpan * factor));
+      if (newSpan >= dur * 0.98) {
+        app.trimZoomed = false;
+        app.trimViewStart = 0;
+        app.trimViewEnd = dur;
+      } else {
+        const rel = (focusSec - vStart) / Math.max(0.001, curSpan);
+        let ns = focusSec - rel * newSpan;
+        ns = Math.max(0, Math.min(dur - newSpan, ns));
+        app.trimZoomed = true;
+        app.trimViewStart = ns;
+        app.trimViewEnd = ns + newSpan;
+      }
+      updateTrimZoomButtons();
+      renderTrimmer();
+    } else if (app.trimZoomed) {
+      e.preventDefault();
+      const { vStart, vEnd } = getTrimmerViewRange();
+      const span = vEnd - vStart;
+      const shift = (e.deltaY > 0 ? 1 : -1) * span * 0.14;
+      const ns = Math.max(0, Math.min(dur - span, vStart + shift));
+      app.trimViewStart = ns;
+      app.trimViewEnd = ns + span;
+      renderTrimmer();
+    }
+  }, { passive: false });
+
   trimCvs.addEventListener("pointerdown", (e) => {
     if (!app.state?.song) return;
     const rect = trimCvs.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const clipS = app.state.config.clip_start_sec;
-    const clipE = app.state.config.clip_end_sec ?? app.state.song.duration_sec;
+    const m = getTrimBoxMetrics(rect);
 
-    if (y < TRIM_TOP) {
+    if (y < TRIM_TOP - 8) {
       if (app.playState !== "stopped" && app.state.result) {
         const sec = trimXToSec(x, rect.width);
         const ratio = app.playMode === "tiles" ? app.state.result.tempo_ratio : ($("chkSyncOrigSpeed").checked ? app.state.result.tempo_ratio : 1);
@@ -1696,20 +2108,43 @@ function wireEvents() {
       return;
     }
 
-    const lx = trimSecToX(clipS, rect.width);
-    const rx = trimSecToX(clipE, rect.width);
     const sec = trimXToSec(x, rect.width);
-    let mode = null;
-    if (Math.abs(x - lx) <= 10) mode = "left";
-    else if (Math.abs(x - rx) <= 10) mode = "right";
-    else if (x > lx + 10 && x < rx - 10) mode = "move";
-    else {
-      mode = sec < clipS ? "left" : "right";
-      if (mode === "left") app.state.config.clip_start_sec = sec;
-      else app.state.config.clip_end_sec = sec;
+    const pitch = trimYToPitch(y, rect.height, m.bounds);
+    let mode = hitTestTrimBox(x, y, m);
+
+    if (mode === "outside") {
+      if (x < m.lx) {
+        mode = "left";
+        app.state.config.clip_start_sec = sec;
+      } else if (x > m.rx) {
+        mode = "right";
+        app.state.config.clip_end_sec = sec;
+      } else if (y < m.ty) {
+        mode = "top";
+        app.state.config.pitch_max = Math.max(m.pLo + 2, pitch);
+        app.state.config.pitch_min = m.pLo;
+      } else {
+        mode = "bottom";
+        app.state.config.pitch_min = Math.min(m.pHi - 2, pitch);
+        app.state.config.pitch_max = m.pHi;
+      }
     }
-    app.trimDrag = { mode, anchorSec: sec, origS: clipS, origE: clipE };
+
+    app.trimDrag = {
+      mode,
+      anchorX: x,
+      anchorY: y,
+      anchorSec: sec,
+      anchorPitch: pitch,
+      axisLock: null, // null | "x" | "y" | "xy" (smart axis lock when sliding a 1-octave box!)
+      origS: app.state.config.clip_start_sec,
+      origE: app.state.config.clip_end_sec ?? m.dur,
+      origPLo: m.pLo,
+      origPHi: m.pHi,
+      hadBand: m.hasBand,
+    };
     trimCvs.setPointerCapture(e.pointerId);
+    updatePitchBandUI();
     renderTrimmer();
   });
 
@@ -1717,30 +2152,79 @@ function wireEvents() {
     if (!app.state?.song) return;
     const rect = trimCvs.getBoundingClientRect();
     const x = e.clientX - rect.left;
-    const dur = app.state.song.duration_sec;
+    const y = e.clientY - rect.top;
+    const m = getTrimBoxMetrics(rect);
+
     if (!app.trimDrag) {
-      const lx = trimSecToX(app.state.config.clip_start_sec, rect.width);
-      const rx = trimSecToX(app.state.config.clip_end_sec ?? dur, rect.width);
-      trimCvs.style.cursor = (Math.abs(x - lx) <= 10 || Math.abs(x - rx) <= 10)
-        ? "ew-resize" : (x > lx && x < rx ? "grab" : "pointer");
+      const hit = hitTestTrimBox(x, y, m);
+      trimCvs.style.cursor =
+        (hit === "left" || hit === "right") ? "ew-resize"
+        : (hit === "top" || hit === "bottom") ? "ns-resize"
+        : (hit === "move") ? "grab"
+        : "pointer";
       return;
     }
+
     const sec = trimXToSec(x, rect.width);
-    const minSpan = Math.min(0.3, dur);
+    const pitch = trimYToPitch(y, rect.height, m.bounds);
+    const minSpanSec = Math.min(0.3, m.dur);
+    const cfg = app.state.config;
+
     if (app.trimDrag.mode === "left") {
-      app.state.config.clip_start_sec = Math.max(0, Math.min(sec, (app.state.config.clip_end_sec ?? dur) - minSpan));
+      cfg.clip_start_sec = Math.max(0, Math.min(sec, (cfg.clip_end_sec ?? m.dur) - minSpanSec));
     } else if (app.trimDrag.mode === "right") {
-      app.state.config.clip_end_sec = Math.min(dur, Math.max(sec, app.state.config.clip_start_sec + minSpan));
-    } else {
-      const span = app.trimDrag.origE - app.trimDrag.origS;
-      const ns = Math.max(0, Math.min(dur - span, app.trimDrag.origS + (sec - app.trimDrag.anchorSec)));
-      app.state.config.clip_start_sec = ns;
-      app.state.config.clip_end_sec = ns + span;
+      cfg.clip_end_sec = Math.min(m.dur, Math.max(sec, cfg.clip_start_sec + minSpanSec));
+    } else if (app.trimDrag.mode === "top") {
+      const lo = app.trimDrag.origPLo;
+      const newHi = Math.max(lo + 2, Math.min(m.bounds.maxP, pitch));
+      cfg.pitch_min = lo;
+      cfg.pitch_max = newHi;
+      if (cfg.pitch_min <= m.bounds.minP && cfg.pitch_max >= m.bounds.maxP) {
+        cfg.pitch_min = null; cfg.pitch_max = null;
+      }
+    } else if (app.trimDrag.mode === "bottom") {
+      const hi = app.trimDrag.origPHi;
+      const newLo = Math.min(hi - 2, Math.max(m.bounds.minP, pitch));
+      cfg.pitch_min = newLo;
+      cfg.pitch_max = hi;
+      if (cfg.pitch_min <= m.bounds.minP && cfg.pitch_max >= m.bounds.maxP) {
+        cfg.pitch_min = null; cfg.pitch_max = null;
+      }
+    } else if (app.trimDrag.mode === "move") {
+      // Smart axis lock: drag straight up/down to sweep pitch band cleanly without bumping time!
+      // Drag left/right to pan time without bumping pitch! Hold Shift for free 2D drag.
+      if (e.shiftKey) {
+        app.trimDrag.axisLock = "xy";
+      } else if (!app.trimDrag.axisLock) {
+        const adx = Math.abs(x - app.trimDrag.anchorX);
+        const ady = Math.abs(y - app.trimDrag.anchorY);
+        if (adx > 5 || ady > 5) {
+          if (app.trimDrag.hadBand && ady >= adx * 1.15) app.trimDrag.axisLock = "y";
+          else if (adx >= ady * 1.15) app.trimDrag.axisLock = "x";
+          else app.trimDrag.axisLock = app.trimDrag.hadBand ? "xy" : "x";
+        }
+      }
+      const lock = app.trimDrag.axisLock || (app.trimDrag.hadBand ? "y" : "x");
+      if (lock === "x" || lock === "xy") {
+        const spanSec = app.trimDrag.origE - app.trimDrag.origS;
+        const ns = Math.max(0, Math.min(m.dur - spanSec, app.trimDrag.origS + (sec - app.trimDrag.anchorSec)));
+        cfg.clip_start_sec = ns;
+        cfg.clip_end_sec = ns + spanSec;
+      }
+      if (app.trimDrag.hadBand && (lock === "y" || lock === "xy")) {
+        const pSpan = app.trimDrag.origPHi - app.trimDrag.origPLo;
+        const dp = pitch - app.trimDrag.anchorPitch;
+        const nLo = Math.max(m.bounds.minP, Math.min(m.bounds.maxP - pSpan, app.trimDrag.origPLo + dp));
+        cfg.pitch_min = nLo;
+        cfg.pitch_max = nLo + pSpan;
+      }
     }
-    $("inpStartSec").value = app.state.config.clip_start_sec.toFixed(2);
-    $("inpEndSec").value = (app.state.config.clip_end_sec ?? dur).toFixed(2);
-    $("inpStartBar").value = secToBar(app.state.config.clip_start_sec).toFixed(1);
-    $("inpEndBar").value = secToBar(app.state.config.clip_end_sec ?? dur).toFixed(1);
+
+    $("inpStartSec").value = cfg.clip_start_sec.toFixed(2);
+    $("inpEndSec").value = (cfg.clip_end_sec ?? m.dur).toFixed(2);
+    $("inpStartBar").value = secToBar(cfg.clip_start_sec).toFixed(1);
+    $("inpEndBar").value = secToBar(cfg.clip_end_sec ?? m.dur).toFixed(1);
+    updatePitchBandUI();
     renderTrimmer();
   });
 
@@ -1750,6 +2234,8 @@ function wireEvents() {
     syncConfig({
       clip_start_sec: app.state.config.clip_start_sec,
       clip_end_sec: app.state.config.clip_end_sec,
+      pitch_min: app.state.config.pitch_min,
+      pitch_max: app.state.config.pitch_max,
     });
   });
 
@@ -1885,7 +2371,7 @@ function wireEvents() {
     const res = app.state?.result;
     if (res && app.playState !== "stopped") {
       let targetSec = pos / Math.max(0.1, res.effective_tiles_per_sec);
-      if (app.playMode === "original" && !$("chkSyncOrigSpeed").checked) {
+      if ((app.playMode === "original" && !$("chkSyncOrigSpeed").checked) || app.playMode === "vocals") {
         targetSec *= Math.max(0.25, res.tempo_ratio);
       }
       seekPlayback(targetSec);
@@ -1899,11 +2385,26 @@ function wireEvents() {
 
     if (e.key === "F1") { e.preventDefault(); $("shortcutsModal").classList.toggle("hidden"); return; }
     if (e.key === "Escape") {
-      if (!$("audioModal").classList.contains("hidden") && !app.audioBusy) { closeAudioStudioModal(); return; }
+      if (!$("audioModal").classList.contains("hidden")) {
+        if (app.previewPlaying) { stopAudioSourcePreview(); return; }
+        if (!app.audioBusy) closeAudioStudioModal();
+        return;
+      }
+      if (!$("settingsModal").classList.contains("hidden")) { $("settingsModal").classList.add("hidden"); return; }
       if (!$("shortcutsModal").classList.contains("hidden")) { $("shortcutsModal").classList.add("hidden"); return; }
       hideContextMenu();
       if (app.playState !== "stopped") { stopPlayback(true); return; }
       if (app.selectedSlot >= 0) { app.selectedSlot = -1; updateSelectionHint(); renderRunway(); return; }
+    }
+
+    if (!$("audioModal").classList.contains("hidden")) {
+      if (!typing && e.code === "Space" && app.audioInfo && !app.audioBusy) {
+        e.preventDefault();
+        if (app.previewPlaying) stopAudioSourcePreview();
+        else if (app.vocalView) $("btnPlayVocalClip").click();
+        else $("btnPlayAudioClip").click();
+      }
+      return;
     }
 
     if (e.ctrlKey && e.key.toLowerCase() === "o") { e.preventDefault(); $("btnOpen").click(); return; }
@@ -2054,15 +2555,160 @@ function wireEvents() {
 }
 
 // ======================================================================
-// AI Audio-to-MIDI Studio Logic & Waveform Canvas
+// AI Audio-to-MIDI Studio Logic & Waveform Canvas (with Vocal Separation Preview)
 // ======================================================================
+function vocalMatchesSelection() {
+  if (!app.vocalView) return false;
+  return (
+    Math.abs(app.vocalView.start_sec - app.audioClipStart) < 0.08 &&
+    Math.abs(app.vocalView.end_sec - app.audioClipEnd) < 0.08
+  );
+}
+
+function currentAudioPreviewSec() {
+  if (app.previewPlaying && app.audioCtx) {
+    return Math.min(
+      app.previewDuration,
+      app.previewOffsetSec + (app.audioCtx.currentTime - app.previewStartCtxTime)
+    );
+  }
+  return app.previewOffsetSec || 0;
+}
+
 function stopAudioSourcePreview() {
   if (app.previewSrc) {
     try { app.previewSrc.onended = null; app.previewSrc.stop(); } catch (_) {}
     app.previewSrc.disconnect();
     app.previewSrc = null;
   }
-  $("btnStopAudioPreview").disabled = true;
+  if (app.previewRafId) {
+    cancelAnimationFrame(app.previewRafId);
+    app.previewRafId = null;
+  }
+  app.previewPlaying = false;
+  app.previewKind = "none";
+  app.previewOffsetSec = 0;
+  updateAudioStudioUI();
+  renderWaveCanvas();
+}
+
+function startAudioPreviewLoop() {
+  if (app.previewRafId) cancelAnimationFrame(app.previewRafId);
+  const tick = () => {
+    if (!app.previewPlaying) return;
+    const cur = currentAudioPreviewSec();
+    $("audioPreviewTime").textContent = `${fmtTime(cur)} / ${fmtTime(app.previewDuration)}`;
+    if (!app.scrubbingAudioPreview && app.previewDuration > 0) {
+      $("rngAudioPreview").value = String(Math.round((cur / app.previewDuration) * 1000));
+    }
+    renderWaveCanvas();
+    app.previewRafId = requestAnimationFrame(tick);
+  };
+  app.previewRafId = requestAnimationFrame(tick);
+}
+
+function startAudioPreviewBuffer(buffer, kind, clipStartSec, offsetSec = 0) {
+  ensureAudioCtx();
+  if (app.previewSrc) {
+    try { app.previewSrc.onended = null; app.previewSrc.stop(); } catch (_) {}
+    app.previewSrc.disconnect();
+    app.previewSrc = null;
+  }
+  const dur = buffer.duration || app.previewDuration || 0;
+  const clamped = Math.max(0, Math.min(offsetSec, Math.max(0, dur - 0.03)));
+  const src = app.audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(app.gainNode);
+  src.onended = () => {
+    if (app.previewSrc === src && app.previewPlaying) {
+      stopAudioSourcePreview();
+    }
+  };
+  app.previewSrc = src;
+  app.previewBuffer = buffer;
+  app.previewKind = kind;
+  app.previewDuration = dur;
+  app.previewClipStart = clipStartSec;
+  app.previewOffsetSec = clamped;
+  app.previewStartCtxTime = app.audioCtx.currentTime;
+  app.previewPlaying = true;
+  src.start(0, clamped);
+  updateAudioStudioUI();
+  startAudioPreviewLoop();
+}
+
+function updateAudioStudioUI() {
+  const hasAudio = !!app.audioInfo;
+  const hasVocal = !!app.vocalView;
+  const matched = vocalMatchesSelection();
+  const isVocalMode = app.audioAiMode === "vocal_melody";
+
+  $("btnPlayAudioClip").disabled = !hasAudio || app.audioBusy;
+  $("btnPlayVocalClip").disabled = !hasVocal || app.audioBusy;
+  $("btnStopAudioPreview").disabled = !app.previewPlaying;
+  $("btnExportVocalsWav").classList.toggle("hidden", !hasVocal);
+  $("btnExportVocalsWav").disabled = !hasVocal || app.audioBusy;
+
+  $("btnPlayAudioClip").classList.toggle("playing", app.previewPlaying && app.previewKind === "original");
+  $("btnPlayVocalClip").classList.toggle("playing", app.previewPlaying && app.previewKind === "vocals");
+  $("btnPlayAudioClip").textContent = (app.previewPlaying && app.previewKind === "original") ? "⏹ 原片段" : "▶ 原片段";
+  $("btnPlayVocalClip").textContent = (app.previewPlaying && app.previewKind === "vocals") ? "⏹ 分离人声" : "▶ 分离人声";
+
+  $("waveViewSwitch").classList.toggle("hidden", !hasVocal);
+  $("waveViewSwitch").querySelectorAll("button").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.waveview === app.waveViewMode);
+  });
+
+  $("btnSeparateVocals").classList.toggle("hidden", !isVocalMode);
+  $("btnSeparateVocals").disabled = !hasAudio || app.audioBusy;
+  $("btnSeparateVocals").textContent = matched ? "🎤 重新分离" : "🎤 先分离人声";
+
+  $("btnRunTranscribe").disabled = !hasAudio || app.audioBusy;
+  $("btnRunTranscribe").textContent = (isVocalMode && matched) ? "✨ 用已分离人声转写" : "✨ 开始转写";
+
+  if (isVocalMode) {
+    $("audioFooterHint").textContent = matched
+      ? "人声已就绪：可先点「▶ 分离人声」试听效果，转写将自动复用缓存"
+      : "可先点「🎤 先分离人声」试听分离效果，满意后再转写（不重复耗时）";
+  } else {
+    $("audioFooterHint").textContent = "完成后自动生成 8 音地砖，可在顶栏「导出」保存 .mid";
+  }
+
+  const statusEl = $("audioPreviewStatus");
+  const rng = $("rngAudioPreview");
+  const clipDur = hasAudio ? Math.max(0, app.audioClipEnd - app.audioClipStart) : 0;
+
+  if (app.previewPlaying) {
+    rng.disabled = false;
+    if (app.previewKind === "vocals") {
+      statusEl.textContent = "试听中：分离纯人声（点「▶ 原片段」可无缝 A/B 对比）";
+      statusEl.className = "preview-status-tag playing-vocal";
+    } else {
+      statusEl.textContent = hasVocal
+        ? "试听中：原音频片段（点「▶ 分离人声」可无缝 A/B 对比）"
+        : "试听中：原音频片段";
+      statusEl.className = "preview-status-tag playing-orig";
+    }
+  } else {
+    rng.disabled = true;
+    rng.value = "0";
+    if (!hasAudio) {
+      statusEl.textContent = "选择音频后可试听原片段或先分离人声";
+      statusEl.className = "preview-status-tag";
+      $("audioPreviewTime").textContent = "00:00.0 / 00:00.0";
+    } else if (hasVocal) {
+      const rangeStr = `${app.vocalView.start_sec.toFixed(1)}~${app.vocalView.end_sec.toFixed(1)}s`;
+      statusEl.textContent = matched
+        ? `人声已分离 (${rangeStr}) · 可点击试听对比`
+        : `已缓存分离人声 (${rangeStr}) · 选区已变`;
+      statusEl.className = "preview-status-tag ready";
+      $("audioPreviewTime").textContent = `00:00.0 / ${fmtTime(app.vocalView.duration_sec)}`;
+    } else {
+      statusEl.textContent = isVocalMode ? "点击「先分离人声」可先预览人声剥离效果" : "点击「▶ 原片段」可确认截取位置";
+      statusEl.className = "preview-status-tag";
+      $("audioPreviewTime").textContent = `00:00.0 / ${fmtTime(clipDur)}`;
+    }
+  }
 }
 
 async function openAudioStudioModal() {
@@ -2081,7 +2727,12 @@ async function openAudioStudioModal() {
       badge.textContent = `缺少模型：${miss.join(", ")}`;
       badge.className = "pill pill-warn";
     }
+    if (app.audioInfo) {
+      const vv = await invoke("get_vocal_separation_view");
+      app.vocalView = vv || null;
+    }
   } catch (_) {}
+  updateAudioStudioUI();
   requestAnimationFrame(() => renderWaveCanvas());
 }
 
@@ -2092,6 +2743,8 @@ function closeAudioStudioModal() {
 
 function applyLoadedAudioView(view) {
   app.audioInfo = view;
+  app.vocalView = null;
+  app.waveViewMode = "overlay";
   app.audioClipStart = 0;
   // Default select first 30s (or full clip if <= 35s) for fast, crisp chorus transcription
   app.audioClipEnd = view.duration_sec <= 35 ? view.duration_sec : 30.0;
@@ -2102,9 +2755,8 @@ function applyLoadedAudioView(view) {
   $("inpAudioStart").value = app.audioClipStart.toFixed(1);
   $("inpAudioEnd").value = app.audioClipEnd.toFixed(1);
   $("audioClipDur").textContent = `已选 ${(app.audioClipEnd - app.audioClipStart).toFixed(1)}s`;
-  $("btnPlayAudioClip").disabled = false;
-  $("btnPlayVocalClip").disabled = !view.has_isolated_vocals;
-  $("btnRunTranscribe").disabled = false;
+  $("transcribeProgWrap").classList.add("hidden");
+  updateAudioStudioUI();
   renderWaveCanvas();
 }
 
@@ -2123,7 +2775,7 @@ function renderWaveCanvas() {
     ctx.font = "13px 'Microsoft YaHei UI', sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("点击上方「选择 MP3 / 音频文件」或直接把 MP3 拖入窗口", w / 2, h / 2);
+    ctx.fillText("点击上方「选择音频」或直接把 MP3 拖入窗口", w / 2, h / 2);
     return;
   }
 
@@ -2143,26 +2795,59 @@ function renderWaveCanvas() {
   ctx.lineTo(padL + innerW, midY);
   ctx.stroke();
 
-  // Waveform bars
-  const peaks = info.peaks;
-  const barStep = innerW / peaks.length;
-  const barW = Math.max(1.2, barStep * 0.72);
-  for (let i = 0; i < peaks.length; i++) {
-    const x = padL + i * barStep;
-    const bh = Math.max(2, peaks[i] * (h - 22));
-    const inside = x >= lx && x <= rx;
-    ctx.fillStyle = inside ? "#8b6eff" : (dark ? "rgba(148,163,184,0.28)" : "rgba(148,163,184,0.5)");
-    drawRoundRect(ctx, x, midY - bh / 2, barW, bh, 1);
-    ctx.fill();
+  const hasVocal = !!(app.vocalView && app.vocalView.peaks?.length);
+  const showOrig = !hasVocal || app.waveViewMode !== "vocals";
+  const showVocal = hasVocal && app.waveViewMode !== "original";
+
+  // 1. Original waveform bars
+  if (showOrig) {
+    const peaks = info.peaks;
+    const barStep = innerW / peaks.length;
+    const barW = Math.max(1.2, barStep * 0.72);
+    for (let i = 0; i < peaks.length; i++) {
+      const x = padL + i * barStep;
+      const bh = Math.max(2, peaks[i] * (h - 22));
+      const inside = x >= lx && x <= rx;
+      if (inside && showVocal) {
+        ctx.fillStyle = dark ? "rgba(139, 110, 255, 0.34)" : "rgba(124, 92, 255, 0.28)";
+      } else {
+        ctx.fillStyle = inside ? "#8b6eff" : (dark ? "rgba(148,163,184,0.28)" : "rgba(148,163,184,0.5)");
+      }
+      drawRoundRect(ctx, x, midY - bh / 2, barW, bh, 1);
+      ctx.fill();
+    }
   }
 
-  // Dim outside
+  // 2. Separated vocal waveform bars (crisp emerald mapped onto its exact time range)
+  if (showVocal) {
+    const vv = app.vocalView;
+    const vx0 = secToX(vv.start_sec);
+    const vx1 = secToX(vv.end_sec);
+    const vw = Math.max(4, vx1 - vx0);
+    const vpeaks = vv.peaks;
+    const step = vw / vpeaks.length;
+    const bw = Math.max(1.2, step * 0.74);
+
+    // Subtle emerald tint behind separated range
+    ctx.fillStyle = dark ? "rgba(16, 185, 129, 0.10)" : "rgba(16, 185, 129, 0.08)";
+    ctx.fillRect(vx0, 0, vw, h);
+
+    ctx.fillStyle = "#10b981";
+    for (let i = 0; i < vpeaks.length; i++) {
+      const x = vx0 + i * step;
+      const bh = Math.max(1.5, vpeaks[i] * (h - 22));
+      drawRoundRect(ctx, x, midY - bh / 2, bw, bh, 1);
+      ctx.fill();
+    }
+  }
+
+  // Dim outside current selection
   ctx.fillStyle = dark ? "rgba(4,8,18,0.54)" : "rgba(15,23,42,0.14)";
   if (lx > padL) ctx.fillRect(padL, 0, lx - padL, h);
   if (rx < padL + innerW) ctx.fillRect(rx, 0, padL + innerW - rx, h);
 
   // Selection frame + handles
-  ctx.fillStyle = "rgba(124, 92, 255, 0.12)";
+  ctx.fillStyle = "rgba(124, 92, 255, 0.09)";
   ctx.fillRect(lx, 0, Math.max(2, rx - lx), h);
   ctx.strokeStyle = "#7c5cff";
   ctx.lineWidth = 2;
@@ -2175,6 +2860,24 @@ function renderWaveCanvas() {
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 1.2;
     ctx.stroke();
+  }
+
+  // 3. Live Preview Playhead Needle
+  if (app.previewPlaying) {
+    const absSec = app.previewClipStart + currentAudioPreviewSec();
+    const px = secToX(absSec);
+    ctx.save();
+    ctx.strokeStyle = app.previewKind === "vocals" ? "#10b981" : "#3b82f6";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+    ctx.fillStyle = app.previewKind === "vocals" ? "#10b981" : "#3b82f6";
+    ctx.beginPath();
+    ctx.arc(px, 7, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
   }
 }
 
@@ -2200,9 +2903,18 @@ function wireAudioStudioEvents() {
       $("inpFrameThresh").value = "0.30";
       $("inpMinNoteMs").value = "65";
     }
+    updateAudioStudioUI();
   };
   $("cardModePiano").addEventListener("click", () => setAiMode("piano"));
   $("cardModeVocal").addEventListener("click", () => setAiMode("vocal_melody"));
+
+  $("waveViewSwitch").querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      app.waveViewMode = btn.dataset.waveview;
+      updateAudioStudioUI();
+      renderWaveCanvas();
+    });
+  });
 
   const syncAudioInputs = () => {
     if (!app.audioInfo) return;
@@ -2212,12 +2924,28 @@ function wireAudioStudioEvents() {
     $("inpAudioStart").value = app.audioClipStart.toFixed(1);
     $("inpAudioEnd").value = app.audioClipEnd.toFixed(1);
     $("audioClipDur").textContent = `已选 ${(app.audioClipEnd - app.audioClipStart).toFixed(1)}s`;
+    updateAudioStudioUI();
     renderWaveCanvas();
   };
   $("inpAudioStart").addEventListener("change", syncAudioInputs);
   $("inpAudioEnd").addEventListener("change", syncAudioInputs);
 
   const playSource = async (useVocals) => {
+    const targetKind = useVocals ? "vocals" : "original";
+    if (app.previewPlaying && app.previewKind === targetKind) {
+      stopAudioSourcePreview();
+      return;
+    }
+
+    // Seamless A/B comparison: preserve playback timestamp when switching between original and vocals!
+    let targetOffset = 0;
+    const clipStart = useVocals && app.vocalView ? app.vocalView.start_sec : app.audioClipStart;
+    if (app.previewPlaying && app.previewKind !== targetKind) {
+      const curAbsSec = app.previewClipStart + currentAudioPreviewSec();
+      const rel = curAbsSec - clipStart;
+      if (rel > 0.05) targetOffset = rel;
+    }
+
     stopPlayback(true);
     stopAudioSourcePreview();
     try {
@@ -2228,23 +2956,29 @@ function wireAudioStudioEvents() {
       });
       if (!resp.wav_base64) return;
       const buf = await decodeBase64Wav(resp.wav_base64);
-      const src = app.audioCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(app.gainNode);
-      src.onended = () => {
-        if (app.previewSrc === src) {
-          app.previewSrc = null;
-          $("btnStopAudioPreview").disabled = true;
-        }
-      };
-      app.previewSrc = src;
-      $("btnStopAudioPreview").disabled = false;
-      src.start(0);
+      const offset = targetOffset < Math.max(0, buf.duration - 0.15) ? targetOffset : 0;
+      startAudioPreviewBuffer(buf, targetKind, clipStart, offset);
     } catch (e) { showToast(`试听失败: ${e}`); }
   };
   $("btnPlayAudioClip").addEventListener("click", () => playSource(false));
   $("btnPlayVocalClip").addEventListener("click", () => playSource(true));
   $("btnStopAudioPreview").addEventListener("click", stopAudioSourcePreview);
+
+  $("rngAudioPreview").addEventListener("pointerdown", () => { app.scrubbingAudioPreview = true; });
+  $("rngAudioPreview").addEventListener("pointerup", () => {
+    app.scrubbingAudioPreview = false;
+    if (app.previewPlaying && app.previewBuffer && app.previewDuration > 0) {
+      const targetSec = (Number($("rngAudioPreview").value) / 1000) * app.previewDuration;
+      startAudioPreviewBuffer(app.previewBuffer, app.previewKind, app.previewClipStart, targetSec);
+    }
+  });
+
+  $("btnExportVocalsWav").addEventListener("click", async () => {
+    try {
+      const saved = await invoke("export_vocals_wav_dialog");
+      if (saved) showToast("分离人声音频 (.wav) 已导出");
+    } catch (e) { showToast(`导出人声失败: ${e}`); }
+  });
 
   // Waveform canvas drag trimming
   const waveCvs = $("waveCanvas");
@@ -2272,6 +3006,10 @@ function wireAudioStudioEvents() {
     }
     app.waveDrag = { mode, anchorSec: sec, origS: app.audioClipStart, origE: app.audioClipEnd };
     waveCvs.setPointerCapture(e.pointerId);
+    $("inpAudioStart").value = app.audioClipStart.toFixed(1);
+    $("inpAudioEnd").value = app.audioClipEnd.toFixed(1);
+    $("audioClipDur").textContent = `已选 ${(app.audioClipEnd - app.audioClipStart).toFixed(1)}s`;
+    updateAudioStudioUI();
     renderWaveCanvas();
   });
 
@@ -2302,20 +3040,56 @@ function wireAudioStudioEvents() {
     $("inpAudioStart").value = app.audioClipStart.toFixed(1);
     $("inpAudioEnd").value = app.audioClipEnd.toFixed(1);
     $("audioClipDur").textContent = `已选 ${(app.audioClipEnd - app.audioClipStart).toFixed(1)}s`;
+    updateAudioStudioUI();
     renderWaveCanvas();
   });
 
   waveCvs.addEventListener("pointerup", () => { app.waveDrag = null; });
 
-  // Run AI Transcription!
+  // Standalone Step 1: Separate Vocals Only (for immediate preview & A/B comparison!)
+  $("btnSeparateVocals").addEventListener("click", async () => {
+    if (!app.audioInfo || app.audioBusy) return;
+    stopPlayback(true);
+    stopAudioSourcePreview();
+    app.audioBusy = true;
+    $("btnPickAudio").disabled = true;
+    $("btnCloseAudioModal").disabled = true;
+    updateAudioStudioUI();
+    $("transcribeProgWrap").classList.remove("hidden");
+    $("aiProgText").textContent = "正在启动 UVR 人声分离引擎...";
+    $("aiProgPct").textContent = "2%";
+    $("aiProgFill").style.width = "2%";
+
+    try {
+      const view = await invoke("separate_loaded_audio_vocals", {
+        startSec: app.audioClipStart,
+        endSec: app.audioClipEnd,
+      });
+      app.vocalView = view;
+      app.waveViewMode = "overlay";
+      app.audioInfo.has_isolated_vocals = true;
+      showToast("人声分离完成！点击「▶ 分离人声」即可试听对比");
+    } catch (e) {
+      showToast(`人声分离失败: ${e}`);
+      $("aiProgText").textContent = `失败：${e}`;
+    } finally {
+      app.audioBusy = false;
+      $("btnPickAudio").disabled = false;
+      $("btnCloseAudioModal").disabled = false;
+      updateAudioStudioUI();
+      renderWaveCanvas();
+    }
+  });
+
+  // Run AI Transcription! (Automatically reuses separated vocal cache if range matches!)
   $("btnRunTranscribe").addEventListener("click", async () => {
     if (!app.audioInfo || app.audioBusy) return;
     stopPlayback(true);
     stopAudioSourcePreview();
     app.audioBusy = true;
-    $("btnRunTranscribe").disabled = true;
     $("btnPickAudio").disabled = true;
     $("btnCloseAudioModal").disabled = true;
+    updateAudioStudioUI();
     $("transcribeProgWrap").classList.remove("hidden");
     $("aiProgText").textContent = "正在启动本地 AI 引擎...";
     $("aiProgPct").textContent = "2%";
@@ -2337,7 +3111,9 @@ function wireAudioStudioEvents() {
       applyState(nextState, false);
       if (nextState.has_isolated_vocals) {
         app.audioInfo.has_isolated_vocals = true;
-        $("btnPlayVocalClip").disabled = false;
+        try {
+          app.vocalView = await invoke("get_vocal_separation_view");
+        } catch (_) {}
       }
       closeAudioStudioModal();
       const noteCnt = nextState.song?.tracks?.[0]?.note_count || 0;
@@ -2348,11 +3124,80 @@ function wireAudioStudioEvents() {
       $("aiProgText").textContent = `失败：${e}`;
     } finally {
       app.audioBusy = false;
-      $("btnRunTranscribe").disabled = false;
       $("btnPickAudio").disabled = false;
       $("btnCloseAudioModal").disabled = false;
+      updateAudioStudioUI();
     }
   });
+}
+
+// ======================================================================
+// Settings, Theme Sync & GitHub Update Checker
+// ======================================================================
+function setTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  $("btnTheme").textContent = theme === "dark" ? "☀" : "🌙";
+  $("btnSetThemeLight").classList.toggle("active", theme !== "dark");
+  $("btnSetThemeDark").classList.toggle("active", theme === "dark");
+  renderAllCanvases();
+}
+
+async function openSettingsModal() {
+  $("settingsModal").classList.remove("hidden");
+  const curTheme = document.documentElement.getAttribute("data-theme") || "light";
+  $("btnSetThemeLight").classList.toggle("active", curTheme !== "dark");
+  $("btnSetThemeDark").classList.toggle("active", curTheme === "dark");
+  $("selSettingsLabelMode").value = app.labelMode;
+  $("chkSettingsExpandTrim").checked = app.trimExpanded;
+
+  try {
+    const info = await invoke("get_app_info");
+    app.appInfo = info;
+    $("settingsVerPill").textContent = `v${info.version}`;
+    $("settingsAboutFoot").textContent = `${info.name} v${info.version} · 星布谷地音乐地砖转换器 · MIT License · Rust + Tauri 2`;
+    const ms = info.model_status;
+    if (ms.ort_ready && ms.basic_pitch_ready && ms.vocal_mdx_ready) {
+      $("settingsModelStatus").textContent = "已就绪 (Basic Pitch ✓ · UVR ✓)";
+    } else {
+      const miss = [];
+      if (!ms.ort_ready) miss.push("onnxruntime.dll");
+      if (!ms.basic_pitch_ready) miss.push("Basic Pitch");
+      if (!ms.vocal_mdx_ready) miss.push("UVR");
+      $("settingsModelStatus").textContent = `缺少：${miss.join(", ")}`;
+    }
+  } catch (_) {}
+}
+
+async function runCheckGithubUpdate() {
+  const btn = $("btnCheckUpdate");
+  const box = $("updateStatusBox");
+  const txt = $("updateStatusText");
+  const dlBtn = $("btnOpenReleasePage");
+
+  btn.disabled = true;
+  btn.textContent = "⏳ 检查中...";
+  dlBtn.classList.add("hidden");
+  box.className = "update-box";
+  txt.textContent = "正在连接 GitHub 获取最新 Release 信息...";
+
+  try {
+    const res = await invoke("check_github_update");
+    app.latestReleaseUrl = res.release_url;
+    if (res.has_update) {
+      box.className = "update-box has-update";
+      txt.textContent = `发现新版本 v${res.latest_version}（当前 v${res.current_version}）：${res.release_name}`;
+      dlBtn.classList.remove("hidden");
+    } else {
+      box.className = "update-box up-to-date";
+      txt.textContent = `已是最新版本 ✓（当前 v${res.current_version} · 线上最新 v${res.latest_version}）`;
+    }
+  } catch (e) {
+    box.className = "update-box has-error";
+    txt.textContent = String(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 检查更新";
+  }
 }
 
 // ======================================================================
